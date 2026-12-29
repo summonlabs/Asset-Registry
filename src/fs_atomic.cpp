@@ -23,7 +23,6 @@
 namespace asset_registry::internal {
 namespace {
 
-constexpr std::size_t kCopyBufferBytes = 1U << 16U;
 
 [[nodiscard]] std::string describe_error(const std::error_code& code) {
     return code.message() + " (system error " + std::to_string(code.value()) + ")";
@@ -32,42 +31,61 @@ constexpr std::size_t kCopyBufferBytes = 1U << 16U;
 }  // namespace
 
 std::string last_system_error() {
+#ifdef _WIN32
+    const std::error_code code(static_cast<int>(::GetLastError()), std::system_category());
+#else
     const std::error_code code(errno, std::generic_category());
+#endif
     return describe_error(code);
+}
+
+std::string path_text(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+std::filesystem::path path_from_text(std::string_view text) {
+    return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
 Outcome<std::string> read_file_bounded(const std::filesystem::path& path, std::uint64_t max_bytes) {
     std::error_code error;
     const std::filesystem::file_status status = std::filesystem::status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return make_error(ErrorCode::StoreNotFound, "file does not exist: " + path_text(path));
+    }
     if (error) {
-        if (!std::filesystem::exists(path)) {
-            return make_error(ErrorCode::StoreNotFound, "file does not exist: " + path.string());
-        }
-        return make_error(ErrorCode::StoreIoError, "cannot stat file: " + path.string() + ": " + describe_error(error));
+        return make_error(ErrorCode::StoreIoError, "cannot stat file: " + path_text(path) + ": " + describe_error(error));
     }
     if (!std::filesystem::is_regular_file(status)) {
-        return make_error(ErrorCode::StoreLayoutInvalid, "path is not a regular file: " + path.string());
+        return make_error(ErrorCode::StoreLayoutInvalid, "path is not a regular file: " + path_text(path));
     }
     const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error == std::errc::no_such_file_or_directory) {
+        return make_error(ErrorCode::StoreNotFound, "file does not exist: " + path_text(path));
+    }
     if (error) {
-        return make_error(ErrorCode::StoreIoError, "cannot size file: " + path.string() + ": " + describe_error(error));
+        return make_error(ErrorCode::StoreIoError, "cannot size file: " + path_text(path) + ": " + describe_error(error));
     }
     if (size > max_bytes) {
         return make_error(ErrorCode::StoreIntegrityFailed,
-                          "file exceeds the permitted size: " + path.string() + " is " + std::to_string(size) +
+                          "file exceeds the permitted size: " + path_text(path) + " is " + std::to_string(size) +
                               " bytes, limit is " + std::to_string(max_bytes));
     }
 
     std::ifstream stream(path, std::ios::binary);
     if (!stream) {
-        return make_error(ErrorCode::StoreIoError, "cannot open file for reading: " + path.string());
+        if (std::filesystem::status(path, error).type() == std::filesystem::file_type::not_found) {
+            return make_error(ErrorCode::StoreNotFound, "file does not exist: " + path_text(path));
+        }
+        return make_error(ErrorCode::StoreIoError, "cannot open file for reading: " + path_text(path));
     }
     std::string contents;
     contents.resize(static_cast<std::size_t>(size));
     if (size > 0) {
         stream.read(contents.data(), static_cast<std::streamsize>(size));
         if (!stream) {
-            return make_error(ErrorCode::StoreIoError, "short read on file: " + path.string());
+            return make_error(ErrorCode::StoreIoError, "short read on file: " + path_text(path));
         }
     }
     return contents;
@@ -75,21 +93,22 @@ Outcome<std::string> read_file_bounded(const std::filesystem::path& path, std::u
 
 Outcome<void> ensure_directory(const std::filesystem::path& directory) {
     std::error_code error;
-    if (std::filesystem::exists(directory, error)) {
+    const std::filesystem::file_status status = std::filesystem::status(directory, error);
+    if (status.type() != std::filesystem::file_type::not_found) {
         if (error) {
             return make_error(ErrorCode::StoreIoError,
-                              "cannot query directory: " + directory.string() + ": " + describe_error(error));
+                              "cannot query directory: " + path_text(directory) + ": " + describe_error(error));
         }
-        if (!std::filesystem::is_directory(directory)) {
+        if (!std::filesystem::is_directory(status)) {
             return make_error(ErrorCode::StoreLayoutInvalid,
-                              "path exists but is not a directory: " + directory.string());
+                              "path exists but is not a directory: " + path_text(directory));
         }
         return Outcome<void>{};
     }
     std::filesystem::create_directories(directory, error);
     if (error) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot create directory: " + directory.string() + ": " + describe_error(error));
+                          "cannot create directory: " + path_text(directory) + ": " + describe_error(error));
     }
     return Outcome<void>{};
 }
@@ -145,27 +164,27 @@ Outcome<void> write_file_flushed(const std::filesystem::path& path, std::string_
     }
     if (handle == INVALID_HANDLE_VALUE) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot create file: " + path.string() + ": " + last_system_error());
+                          "cannot create file: " + path_text(path) + ": " + last_system_error());
     }
     std::size_t written = 0;
     while (written < bytes.size()) {
         const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - written, 1U << 30U));
         DWORD produced = 0;
         if (::WriteFile(handle, bytes.data() + written, chunk, &produced, nullptr) == 0) {
+            const std::string detail = last_system_error();
             ::CloseHandle(handle);
-            return make_error(ErrorCode::StoreIoError,
-                              "write failed: " + path.string() + ": " + last_system_error());
+            return make_error(ErrorCode::StoreIoError, "write failed: " + path_text(path) + ": " + detail);
         }
         if (produced == 0) {
             ::CloseHandle(handle);
-            return make_error(ErrorCode::StoreIoError, "write made no progress: " + path.string());
+            return make_error(ErrorCode::StoreIoError, "write made no progress: " + path_text(path));
         }
         written += produced;
     }
     if (::FlushFileBuffers(handle) == 0) {
+        const std::string detail = last_system_error();
         ::CloseHandle(handle);
-        return make_error(ErrorCode::StoreIoError,
-                          "flush failed: " + path.string() + ": " + last_system_error());
+        return make_error(ErrorCode::StoreIoError, "flush failed: " + path_text(path) + ": " + detail);
     }
     ::CloseHandle(handle);
     return Outcome<void>{};
@@ -173,7 +192,7 @@ Outcome<void> write_file_flushed(const std::filesystem::path& path, std::string_
     const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (descriptor < 0) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot create file: " + path.string() + ": " + last_system_error());
+                          "cannot create file: " + path_text(path) + ": " + last_system_error());
     }
     std::size_t written = 0;
     while (written < bytes.size()) {
@@ -184,17 +203,17 @@ Outcome<void> write_file_flushed(const std::filesystem::path& path, std::string_
             }
             const std::string detail = last_system_error();
             ::close(descriptor);
-            return make_error(ErrorCode::StoreIoError, "write failed: " + path.string() + ": " + detail);
+            return make_error(ErrorCode::StoreIoError, "write failed: " + path_text(path) + ": " + detail);
         }
         written += static_cast<std::size_t>(produced);
     }
     if (::fsync(descriptor) != 0) {
         const std::string detail = last_system_error();
         ::close(descriptor);
-        return make_error(ErrorCode::StoreIoError, "flush failed: " + path.string() + ": " + detail);
+        return make_error(ErrorCode::StoreIoError, "flush failed: " + path_text(path) + ": " + detail);
     }
     if (::close(descriptor) != 0) {
-        return make_error(ErrorCode::StoreIoError, "close failed: " + path.string() + ": " + last_system_error());
+        return make_error(ErrorCode::StoreIoError, "close failed: " + path_text(path) + ": " + last_system_error());
     }
     return Outcome<void>{};
 #endif
@@ -202,21 +221,53 @@ Outcome<void> write_file_flushed(const std::filesystem::path& path, std::string_
 
 Outcome<void> publish_replace(const std::filesystem::path& source, const std::filesystem::path& destination) {
 #ifdef _WIN32
-    if (::MoveFileExW(source.wstring().c_str(), destination.wstring().c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        return make_error(ErrorCode::StorePublishFailed,
-                          "atomic replace failed: " + source.string() + " -> " + destination.string() + ": " +
-                              last_system_error());
+    // While a reader has the destination open, or a scanner the freshly staged
+    // source, the move fails with a sharing error until that reader closes it, so
+    // it is retried for a bounded time (about 2 s). A directory in the way is not
+    // transient and fails at once.
+    for (int attempt = 0;; ++attempt) {
+        if (::MoveFileExW(source.wstring().c_str(), destination.wstring().c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            return Outcome<void>{};
+        }
+        const DWORD last_error = ::GetLastError();
+        const DWORD attributes = ::GetFileAttributesW(destination.wstring().c_str());
+        const bool directory =
+            attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool transient = (last_error == ERROR_ACCESS_DENIED || last_error == ERROR_SHARING_VIOLATION ||
+                                last_error == ERROR_LOCK_VIOLATION) &&
+                               !directory;
+        if (!transient || attempt >= 100) {
+            return make_error(ErrorCode::StorePublishFailed,
+                              "atomic replace failed: " + path_text(source) + " -> " + path_text(destination) + ": " +
+                                  describe_error(std::error_code(static_cast<int>(last_error), std::system_category())));
+        }
+        ::Sleep(20);
     }
-    return Outcome<void>{};
 #else
     if (::rename(source.c_str(), destination.c_str()) != 0) {
         return make_error(ErrorCode::StorePublishFailed,
-                          "atomic replace failed: " + source.string() + " -> " + destination.string() + ": " +
+                          "atomic replace failed: " + path_text(source) + " -> " + path_text(destination) + ": " +
                               last_system_error());
     }
-    return sync_directory(destination.parent_path());
+    // The rename took effect. That its directory entry could not be flushed does
+    // not take it back, so it is not a failed replacement.
+    (void)sync_directory(destination.parent_path());
+    return Outcome<void>{};
 #endif
+}
+
+Outcome<void> replace_file_flushed(const std::filesystem::path& tmp_directory,
+                                   const std::filesystem::path& destination, std::string_view bytes) {
+    const Outcome<std::filesystem::path> staged = stage_file(tmp_directory, path_text(destination.filename()), bytes);
+    if (!staged) {
+        return staged.error();
+    }
+    const Outcome<void> replaced = publish_replace(staged.value(), destination);
+    if (!replaced) {
+        (void)remove_file(staged.value());
+    }
+    return replaced;
 }
 
 Outcome<void> sync_directory(const std::filesystem::path& directory) {
@@ -230,13 +281,13 @@ Outcome<void> sync_directory(const std::filesystem::path& directory) {
     const int descriptor = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (descriptor < 0) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot open directory for flush: " + directory.string() + ": " + last_system_error());
+                          "cannot open directory for flush: " + path_text(directory) + ": " + last_system_error());
     }
     if (::fsync(descriptor) != 0) {
         const std::string detail = last_system_error();
         ::close(descriptor);
         return make_error(ErrorCode::StoreIoError,
-                          "directory flush failed: " + directory.string() + ": " + detail);
+                          "directory flush failed: " + path_text(directory) + ": " + detail);
     }
     ::close(descriptor);
     return Outcome<void>{};
@@ -252,7 +303,7 @@ Outcome<std::filesystem::path> stage_file(const std::filesystem::path& tmp_direc
     std::filesystem::create_directories(tmp_directory, error);
     if (error) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot create staging directory: " + tmp_directory.string() + ": " +
+                          "cannot create staging directory: " + path_text(tmp_directory) + ": " +
                               describe_error(error));
     }
     // A unique staging name keeps concurrent recoverers from colliding even
@@ -278,7 +329,7 @@ Outcome<void> remove_file(const std::filesystem::path& path) {
         return Outcome<void>{};
     }
     if (error) {
-        return make_error(ErrorCode::StoreIoError, "cannot remove file: " + path.string() + ": " + describe_error(error));
+        return make_error(ErrorCode::StoreIoError, "cannot remove file: " + path_text(path) + ": " + describe_error(error));
     }
     // Nothing to remove is success: removal is idempotent by design.
     return Outcome<void>{};
@@ -287,24 +338,24 @@ Outcome<void> remove_file(const std::filesystem::path& path) {
 Outcome<std::vector<std::string>> list_files(const std::filesystem::path& directory) {
     std::vector<std::string> names;
     std::error_code error;
-    if (!std::filesystem::exists(directory, error)) {
+    if (std::filesystem::status(directory, error).type() == std::filesystem::file_type::not_found) {
         return names;
     }
     if (error) {
         return make_error(ErrorCode::StoreIoError,
-                          "cannot query directory: " + directory.string() + ": " + describe_error(error));
+                          "cannot query directory: " + path_text(directory) + ": " + describe_error(error));
     }
     std::filesystem::directory_iterator iterator(directory, error);
-    if (error) {
-        return make_error(ErrorCode::StoreIoError,
-                          "cannot enumerate directory: " + directory.string() + ": " + describe_error(error));
-    }
-    for (const std::filesystem::directory_entry& entry : iterator) {
+    for (; !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error)) {
         std::error_code entry_error;
-        if (!entry.is_regular_file(entry_error) || entry_error) {
+        if (!iterator->is_regular_file(entry_error) || entry_error) {
             continue;
         }
-        names.push_back(entry.path().filename().string());
+        names.push_back(path_text(iterator->path().filename()));
+    }
+    if (error) {
+        return make_error(ErrorCode::StoreIoError,
+                          "cannot enumerate directory: " + path_text(directory) + ": " + describe_error(error));
     }
     std::sort(names.begin(), names.end());
     return names;

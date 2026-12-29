@@ -77,4 +77,39 @@ if(NOT compare_status EQUAL 0)
     message(FATAL_ERROR "two exports of one snapshot are not byte-identical")
 endif()
 
+# A repeated registration with its idempotency key is a retry: it succeeds and adds nothing.
+foreach(attempt RANGE 1 2)
+    execute_process(COMMAND "${CLI}" attach "${STORE}" 11111111-1111-4111-8111-111111111111
+            --rack site-alpha.hall-1.rack-4 --writer cli-example --idempotency-key attach-rack-4
+        RESULT_VARIABLE attach_status OUTPUT_VARIABLE attach_output ERROR_VARIABLE attach_error)
+    if(NOT attach_status EQUAL 0)
+        message(FATAL_ERROR "attach ${attempt} failed (${attach_status}): ${attach_output} ${attach_error}")
+    endif()
+endforeach()
+
+# Once the asset is active, its unverified rack is what a physical audit has to look at.
+foreach(change IN ITEMS "--installation=not_installed" "--installation=staged" "--installation=installed"
+        "--lifecycle=provisioned" "--lifecycle=active")
+    execute_process(COMMAND "${CLI}" set-state "${STORE}" 11111111-1111-4111-8111-111111111111 "${change}"
+            --writer cli-example
+        RESULT_VARIABLE state_status OUTPUT_VARIABLE state_output ERROR_VARIABLE state_error)
+    if(NOT state_status EQUAL 0)
+        message(FATAL_ERROR "set-state ${change} failed (${state_status}): ${state_output} ${state_error}")
+    endif()
+endforeach()
+execute_process(COMMAND "${CLI}" export "${STORE}" --out "${EXPORT}"
+    RESULT_VARIABLE third_status OUTPUT_QUIET ERROR_VARIABLE third_error)
+if(NOT third_status EQUAL 0)
+    message(FATAL_ERROR "third export failed: ${third_error}")
+endif()
+execute_process(COMMAND "${CONSUMER}" "${EXPORT}"
+    RESULT_VARIABLE audit_status OUTPUT_VARIABLE audit_output ERROR_VARIABLE audit_error)
+if(NOT audit_status EQUAL 0)
+    message(FATAL_ERROR "consumer failed (${audit_status}): ${audit_output} ${audit_error}")
+endif()
+string(FIND "${audit_output}" "needing a physical audit (unverified placement): 1" audit_position)
+if(audit_position EQUAL -1)
+    message(FATAL_ERROR "consumer did not name the active asset with an unverified rack:\n${audit_output}")
+endif()
+
 message(STATUS "export round trip validated: ${EXPORT}")

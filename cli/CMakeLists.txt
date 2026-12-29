@@ -4,7 +4,7 @@
 add_executable(asset_registry_cli main.cpp)
 set_target_properties(asset_registry_cli PROPERTIES OUTPUT_NAME asset-registry)
 target_link_libraries(asset_registry_cli PRIVATE AssetRegistry::AssetRegistry AssetRegistry::warnings
-    AssetRegistry::sanitizer)
+    AssetRegistry::sanitizer Threads::Threads)
 asset_registry_place_library(asset_registry_cli)
 
 install(TARGETS asset_registry_cli

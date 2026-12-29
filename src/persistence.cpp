@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "asset_registry/persistence.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include "asset_registry/text.hpp"
@@ -208,7 +213,17 @@ struct MetaRecord {
     if (!meta.last_writer.empty() && !WriterId::create(meta.last_writer).has_value()) {
         return make_error(ErrorCode::StoreCorrupt, "store metadata records an invalid writer identity");
     }
+    if (encode_meta(meta) != document) {
+        return make_error(ErrorCode::StoreCorrupt, "store metadata is not in its canonical form");
+    }
     return meta;
+}
+
+[[nodiscard]] std::string encode_current(TransactionSequence sequence) {
+    std::string document = "asset-registry-current/1\nsequence=";
+    document += sequence.to_string();
+    document += "\n";
+    return document;
 }
 
 [[nodiscard]] Outcome<TransactionSequence> decode_current(std::string_view document) {
@@ -224,15 +239,12 @@ struct MetaRecord {
     if (!parsed.has_value() || *parsed == 0) {
         return make_error(ErrorCode::StoreCorrupt, "current-generation pointer does not name a generation");
     }
+    if (encode_current(TransactionSequence(*parsed)) != document) {
+        return make_error(ErrorCode::StoreCorrupt, "current-generation pointer is not in its canonical form");
+    }
     return TransactionSequence(*parsed);
 }
 
-[[nodiscard]] std::string encode_current(TransactionSequence sequence) {
-    std::string document = "asset-registry-current/1\nsequence=";
-    document += sequence.to_string();
-    document += "\n";
-    return document;
-}
 #ifdef _WIN32
 using LockHandle = HANDLE;
 // INVALID_HANDLE_VALUE is a cast expression, so it cannot initialise a constexpr
@@ -253,33 +265,37 @@ constexpr LockHandle kInvalidLock = -1;
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD code = ::GetLastError();
         if (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION) {
-            return make_error(ErrorCode::StoreLocked, "another process holds the store lock: " + lock_path.string());
+            return make_error(ErrorCode::StoreLocked, "another process holds the store lock: " + internal::path_text(lock_path));
         }
         return make_error(ErrorCode::StoreOpenFailed,
-                          "cannot open store lock file: " + lock_path.string() + ": " + internal::last_system_error());
+                          "cannot open store lock file: " + internal::path_text(lock_path) + ": " + internal::last_system_error());
     }
     OVERLAPPED overlapped{};
     if (::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped) == 0) {
         const std::string detail = internal::last_system_error();
         ::CloseHandle(handle);
         return make_error(ErrorCode::StoreLocked,
-                          "another process holds the store lock: " + lock_path.string() + ": " + detail);
+                          "another process holds the store lock: " + internal::path_text(lock_path) + ": " + detail);
     }
     return handle;
 #else
     const int descriptor = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (descriptor < 0) {
         return make_error(ErrorCode::StoreOpenFailed,
-                          "cannot open store lock file: " + lock_path.string() + ": " + internal::last_system_error());
+                          "cannot open store lock file: " + internal::path_text(lock_path) + ": " + internal::last_system_error());
     }
-    if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+    int locked = ::flock(descriptor, LOCK_EX | LOCK_NB);
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(descriptor, LOCK_EX | LOCK_NB);
+    }
+    if (locked != 0) {
         const int saved = errno;
         ::close(descriptor);
         if (saved == EWOULDBLOCK || saved == EAGAIN) {
-            return make_error(ErrorCode::StoreLocked, "another process holds the store lock: " + lock_path.string());
+            return make_error(ErrorCode::StoreLocked, "another process holds the store lock: " + internal::path_text(lock_path));
         }
         return make_error(ErrorCode::StoreOpenFailed,
-                          "cannot lock store: " + lock_path.string() + ": " + std::strerror(saved));
+                          "cannot lock store: " + internal::path_text(lock_path) + ": " + std::strerror(saved));
     }
     return descriptor;
 #endif
@@ -304,11 +320,13 @@ struct LoadedGeneration {
     std::uint32_t payload_crc = 0;
     TransactionSequence sequence;
 };
-/// Reads a generation file and verifies header, declared length, payload
-/// integrity, header/payload sequence agreement, and payload decodability.
-
-[[nodiscard]] Outcome<LoadedGeneration> load_generation(const std::filesystem::path& path,
+/// Reads the file of generation `expected` and verifies header, declared length,
+/// payload integrity, payload decodability, and that the file name, the header,
+/// and the payload name the same generation.
+[[nodiscard]] Outcome<LoadedGeneration> load_generation(const std::filesystem::path& generations_directory,
+                                                        TransactionSequence expected,
                                                         const internal::DecodeLimits& decode_limits) {
+    const std::filesystem::path path = generations_directory / generation_file_name(expected);
     const Outcome<std::string> bytes = internal::read_file_bounded(path, decode_limits.max_bytes + 4096U);
     if (!bytes) {
         return bytes.error();
@@ -316,6 +334,10 @@ struct LoadedGeneration {
     const auto header = internal::decode_generation_header(bytes.value());
     if (!header) {
         return header.error();
+    }
+    if (header.value().sequence != expected.value()) {
+        return make_error(ErrorCode::StoreIntegrityFailed,
+                          "generation file is named after another sequence than its header holds: " + internal::path_text(path));
     }
     const std::string_view image = bytes.value();
     const auto payload_bytes = static_cast<std::size_t>(header.value().payload_bytes);
@@ -328,7 +350,7 @@ struct LoadedGeneration {
     const std::uint32_t computed_crc = internal::crc32(payload);
     if (stored_crc != computed_crc) {
         return make_error(ErrorCode::StoreIntegrityFailed,
-                          "generation file payload checksum does not match its contents: " + path.string());
+                          "generation file payload checksum does not match its contents: " + internal::path_text(path));
     }
     auto decoded = internal::decode_store_payload(payload, decode_limits);
     if (!decoded) {
@@ -336,7 +358,11 @@ struct LoadedGeneration {
     }
     if (decoded.value().sequence.value() != header.value().sequence) {
         return make_error(ErrorCode::StoreIntegrityFailed,
-                          "generation file header sequence does not match the payload sequence: " + path.string());
+                          "generation file header sequence does not match the payload sequence: " + internal::path_text(path));
+    }
+    if (decoded.value().epoch.value() != header.value().epoch) {
+        return make_error(ErrorCode::StoreIntegrityFailed,
+                          "generation file header epoch does not match the payload epoch: " + internal::path_text(path));
     }
     LoadedGeneration result;
     result.sequence = TransactionSequence(header.value().sequence);
@@ -344,6 +370,65 @@ struct LoadedGeneration {
     result.payload = std::move(decoded).value();
     return result;
 }
+/// Limits that refuse nothing a store can hold. A generation that only decodes
+/// under these is intact and merely exceeds the configuration of this open.
+[[nodiscard]] internal::DecodeLimits widest_limits() {
+    constexpr std::uint32_t kWide = std::numeric_limits<std::uint32_t>::max();
+    internal::DecodeLimits wide;
+    wide.limits.max_assets = kWide;
+    wide.limits.max_references_per_asset = kWide;
+    wide.limits.max_labels_per_asset = kWide;
+    wide.limits.max_label_value_bytes = kWide;
+    wide.limits.max_provenance_per_asset = kWide;
+    wide.limits.max_generations_per_asset = kWide;
+    wide.limits.max_display_name_bytes = kWide;
+    wide.limits.max_document_bytes = kAbsoluteMaxDocumentBytes;
+    wide.limits.max_import_records = kWide;
+    wide.limits.max_export_records = kWide;
+    wide.limits.max_registry_bytes = kAbsoluteMaxDocumentBytes;
+    wide.limits.max_idempotency_records_per_writer = kWide;
+    wide.limits.max_tracked_writers = kWide;
+    wide.max_bytes = kAbsoluteMaxDocumentBytes + internal::kHeaderBytes + internal::kTrailerBytes;
+    return wide;
+}
+
+/// The error an open reports for a generation that did not load, or nothing when
+/// the generation is damaged and recovery may pass over it. A file that cannot be
+/// read now, that a newer build wrote, or that is intact and exceeds the
+/// configured bounds has failed no check: passing over it would silently bring
+/// back an older inventory.
+[[nodiscard]] std::optional<Error> not_damaged(const std::filesystem::path& generations_directory,
+                                               TransactionSequence sequence, const Error& failure) {
+    if (failure.code() == ErrorCode::StoreIoError || failure.code() == ErrorCode::StoreVersionUnsupported) {
+        return failure;
+    }
+    if (load_generation(generations_directory, sequence, widest_limits())) {
+        return make_error(ErrorCode::StoreIntegrityFailed,
+                          "store holds an intact generation that exceeds what this configuration permits: " +
+                              failure.message());
+    }
+    return std::nullopt;
+}
+
+/// Reads CURRENT or the metadata record beside a writer. While a file is
+/// replaced, Windows shows for an instant no file at all, so a missing one is
+/// looked for again, for the time a replacement waits.
+[[nodiscard]] Outcome<std::string> read_replaced_file(const std::filesystem::path& path, std::uint64_t max_bytes) {
+    for (int attempt = 0;; ++attempt) {
+        auto bytes = internal::read_file_bounded(path, max_bytes);
+#ifdef _WIN32
+        if (!bytes && attempt < 100 &&
+            (bytes.error().code() == ErrorCode::StoreNotFound || bytes.error().code() == ErrorCode::StoreIoError)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+#else
+        (void)attempt;
+#endif
+        return bytes;
+    }
+}
+
 /// Verifies that the authoritative generation's recorded ancestry is intact.
 ///
 /// Each generation records the checksum of the generation it superseded, which
@@ -353,7 +438,8 @@ struct LoadedGeneration {
 
 [[nodiscard]] Outcome<void> verify_generation_chain(const std::filesystem::path& generations_directory,
                                                     const LoadedGeneration& head, std::uint64_t chain_floor,
-                                                    std::size_t max_hops, const internal::DecodeLimits& decode_limits) {
+                                                    std::size_t max_hops, const internal::DecodeLimits& decode_limits,
+                                                    const std::function<std::uint64_t()>& current_floor) {
     std::vector<TransactionSequence> visited;
     const LoadedGeneration* current = &head;
     std::optional<LoadedGeneration> owned;
@@ -368,7 +454,13 @@ struct LoadedGeneration {
         if (predecessor.is_zero() || predecessor.value() < chain_floor) {
             return Outcome<void>{};
         }
-        auto previous = load_generation(generations_directory / generation_file_name(predecessor), decode_limits);
+        auto previous = load_generation(generations_directory, predecessor, decode_limits);
+        // Version 1.0.0 recorded the newest generation it had removed, and a writer
+        // may have retired this one since the floor was read.
+        if (!previous && previous.error().code() == ErrorCode::StoreNotFound &&
+            (predecessor.value() == chain_floor || predecessor.value() < current_floor())) {
+            return Outcome<void>{};
+        }
         if (!previous) {
             return make_error(ErrorCode::StoreIntegrityFailed,
                               "generation ancestry is broken at sequence " + predecessor.to_string() + ": " +
@@ -435,8 +527,7 @@ struct Store::Impl {
     MetaRecord meta;
     RegistryLimits stored_limits = default_limits();
     mutable std::mutex mutex;
-    bool is_open = false;
-    std::vector<char> authoritative_payload;
+    std::atomic<bool> is_open{false};
     std::uint32_t authoritative_crc = 0;
     TransactionSequence authoritative_sequence;
     StoreLoadedState loaded;
@@ -448,7 +539,18 @@ struct Store::Impl {
         std::string reason;
     };
     std::map<std::string, Grant> grants;
+    /// High-water marks of the last published payload.
+    std::map<std::string, MutationSequence> high_water;
+
+    void remember_writers(const std::vector<internal::StoredWriter>& writers) {
+        high_water.clear();
+        for (const internal::StoredWriter& stored : writers) {
+            high_water.emplace(stored.writer.text(), stored.high_water);
+        }
+    }
     AuthorityGeneration next_grant{1};
+    /// Tells the tokens of this store from those of any other one.
+    std::uint64_t issuer = 0;
     LockHandle lock_handle = kInvalidLock;
     [[nodiscard]] bool read_only() const noexcept { return mode == StoreOpenMode::ReadOnly; }
 };
@@ -465,8 +567,15 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
     if (limits_check.has_value()) {
         return make_error(ErrorCode::InvalidLimits, "store bounds are not usable: " + *limits_check);
     }
+    const auto policy_check = validate_policy(options.policy);
+    if (policy_check.has_value()) {
+        return make_error(ErrorCode::InvalidConfiguration, "store policy is not usable: " + *policy_check);
+    }
     if (directory.empty()) {
         return make_error(ErrorCode::InvalidInput, "store directory path must not be empty");
+    }
+    if (!options.initial_writer.empty() && !WriterId::create(options.initial_writer).has_value()) {
+        return make_error(ErrorCode::MalformedWriterId, "the initial writer is not a valid writer identity");
     }
     auto store = std::shared_ptr<Store>(new Store());
     Store& self = *store;
@@ -477,17 +586,25 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
     impl.generations = directory / std::string(kGenerationsDirName);
     impl.tmp = directory / std::string(kTmpDirName);
     impl.stored_limits = options.limits;
+    impl.issuer = AuthorityToken::next_issuer();
     impl.report = RecoveryReport{};
-    if (mode == StoreOpenMode::ReadOnly) {
+    if (mode != StoreOpenMode::CreateIfMissing) {
         std::error_code error;
         const bool exists = std::filesystem::exists(directory, error);
         if (error || !exists) {
-            return make_error(ErrorCode::StoreNotFound, "store directory does not exist: " + directory.string());
+            return make_error(ErrorCode::StoreNotFound, "store directory does not exist: " + internal::path_text(directory));
         }
-        if (!internal::is_regular_file(directory / std::string(kMetaFileName))) {
-            return make_error(ErrorCode::StoreNotFound, "directory holds no asset registry store: " + directory.string());
+        const Outcome<std::vector<std::string>> names = internal::list_files(impl.generations);
+        // The lock file shows that a writer is, or was, here: the record may just
+        // be replaced, and a reader looks for it again below.
+        const bool beside_writer = mode == StoreOpenMode::ReadOnly &&
+                                   internal::is_regular_file(directory / std::string(kLockFileName));
+        if (!internal::is_regular_file(directory / std::string(kMetaFileName)) && names && names.value().empty() &&
+            !beside_writer) {
+            return make_error(ErrorCode::StoreNotFound, "directory holds no asset registry store: " + internal::path_text(directory));
         }
-    } else {
+    }
+    if (mode != StoreOpenMode::ReadOnly) {
         const Outcome<void> created = internal::ensure_directory(directory);
         if (!created) {
             return created.error();
@@ -498,37 +615,59 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         }
         impl.lock_handle = lock.value();
     }
-    const Outcome<void> generations_ready = internal::ensure_directory(impl.generations);
-    if (!generations_ready) {
-        return generations_ready.error();
-    }
     if (mode != StoreOpenMode::ReadOnly) {
+        const Outcome<void> generations_ready = internal::ensure_directory(impl.generations);
+        if (!generations_ready) {
+            return generations_ready.error();
+        }
         const Outcome<void> tmp_ready = internal::ensure_directory(impl.tmp);
         if (!tmp_ready) {
             return tmp_ready.error();
         }
     }
     const std::filesystem::path meta_path = directory / std::string(kMetaFileName);
+    const std::filesystem::path current_path = directory / std::string(kCurrentFileName);
+    const auto read_record = [mode](const std::filesystem::path& path, std::uint64_t max_bytes) {
+        return mode == StoreOpenMode::ReadOnly ? read_replaced_file(path, max_bytes)
+                                               : internal::read_file_bounded(path, max_bytes);
+    };
     MetaRecord meta;
-    const bool meta_exists = internal::is_regular_file(meta_path);
-    if (meta_exists) {
-        const Outcome<std::string> raw = internal::read_file_bounded(meta_path, kMaxMetaBytes);
-        if (!raw) {
-            return raw.error();
+    // Set when the metadata record cannot be used. Everything in it can be told
+    // from the generations, so a store that has one is not lost with the record.
+    std::string meta_problem;
+    const Outcome<std::string> raw_meta = read_record(meta_path, kMaxMetaBytes);
+    const bool meta_exists = raw_meta.has_value() || raw_meta.error().code() != ErrorCode::StoreNotFound;
+    if (!raw_meta) {
+        if (raw_meta.error().code() == ErrorCode::StoreIoError) {
+            return raw_meta.error();
         }
-        const auto decoded = decode_meta(raw.value());
-        if (!decoded) {
+        meta_problem = raw_meta.error().message();
+    } else {
+        const auto decoded = decode_meta(raw_meta.value());
+        if (!decoded && decoded.error().code() == ErrorCode::StoreVersionUnsupported) {
             return decoded.error();
         }
-        meta = decoded.value();
-        if (!meta.policy_fingerprint.empty() && meta.policy_fingerprint != options.policy.to_canonical_string() &&
-            options.require_policy_match) {
+        if (decoded) {
+            meta = decoded.value();
+        } else {
+            meta_problem = decoded.error().message();
+        }
+    }
+    const auto check_policy = [&options](const std::string& fingerprint) -> Outcome<void> {
+        if (options.require_policy_match && !fingerprint.empty() &&
+            fingerprint != options.policy.to_canonical_string()) {
             return make_error(ErrorCode::InvalidConfiguration,
                               "stored policy fingerprint does not match the configured policy: the store was "
                               "written under different rules");
         }
+        return Outcome<void>{};
+    };
+    const Outcome<void> policy_matches = check_policy(meta.policy_fingerprint);
+    if (!policy_matches) {
+        return policy_matches.error();
     }
     impl.meta = meta;
+
     const Outcome<std::vector<std::string>> entries = internal::list_files(impl.generations);
     if (!entries) {
         return entries.error();
@@ -541,11 +680,15 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         }
     }
     std::sort(discovered.begin(), discovered.end());
+    if (meta_exists && discovered.empty() && !meta_problem.empty()) {
+        return make_error(ErrorCode::StoreCorrupt, "store metadata is damaged and no generation can replace it: " +
+                                                       meta_problem);
+    }
     if (!meta_exists && discovered.empty()) {
         // A directory that holds neither metadata nor generations is either a
         // fresh location or a directory that was never a store.
         if (mode == StoreOpenMode::ReadOnly) {
-            return make_error(ErrorCode::StoreNotFound, "directory holds no asset registry store: " + directory.string());
+            return make_error(ErrorCode::StoreNotFound, "directory holds no asset registry store: " + internal::path_text(directory));
         }
         impl.report.action = RecoveryAction::Initialised;
         impl.report.store_modified = true;
@@ -557,12 +700,12 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         impl.meta.retained_generations = 0;
         impl.meta.last_writer = options.initial_writer;
         impl.meta.policy_fingerprint = options.policy.to_canonical_string();
-        const Outcome<void> written = internal::write_file_flushed(meta_path, encode_meta(impl.meta));
+        const Outcome<void> written = internal::replace_file_flushed(impl.tmp, meta_path, encode_meta(impl.meta));
         if (!written) {
             return written.error();
         }
-        const Outcome<void> pointer_written = internal::write_file_flushed(
-            directory / std::string(kCurrentFileName), encode_current(TransactionSequence(0)));
+        const Outcome<void> pointer_written =
+            internal::replace_file_flushed(impl.tmp, current_path, encode_current(TransactionSequence(0)));
         if (!pointer_written) {
             return pointer_written.error();
         }
@@ -576,11 +719,13 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         return store;
     }
     if (discovered.empty()) {
+        if (meta.sequence != 0) {
+            return make_error(ErrorCode::StoreRecoveryImpossible,
+                              "the store metadata records generation " + std::to_string(meta.sequence) + ", but " +
+                                  internal::path_text(impl.generations) + " holds no generation file");
+        }
         // A store whose metadata was accepted but that holds no generation yet is a
-        // valid empty store: the first commit is what creates a generation. The
-        // transaction sequence recorded in the metadata is authoritative here, so a
-        // store that lost its generation files reports the sequence it had rather
-        // than restarting from zero and reissuing identities.
+        // valid empty store: the first commit is what creates a generation.
         impl.report.action = RecoveryAction::None;
         impl.report.detail = "store holds metadata only; the inventory is empty";
         impl.loaded = StoreLoadedState{};
@@ -589,48 +734,62 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         impl.loaded.last_writer = meta.last_writer;
         impl.authoritative_sequence = TransactionSequence(meta.sequence);
     } else {
-        const std::filesystem::path current_path = directory / std::string(kCurrentFileName);
         std::optional<TransactionSequence> named;
-        std::string current_problem = "the current-generation pointer is absent";
-        if (internal::is_regular_file(current_path)) {
-            const Outcome<std::string> raw = internal::read_file_bounded(current_path, kMaxCurrentBytes);
-            if (raw) {
-                const auto decoded = decode_current(raw.value());
-                if (decoded) {
-                    named = decoded.value();
-                } else {
-                    current_problem = decoded.error().message();
-                }
+        std::string current_problem;
+        const auto read_pointer = [&] {
+            named.reset();
+            const Outcome<std::string> raw = read_record(current_path, kMaxCurrentBytes);
+            const Outcome<TransactionSequence> decoded =
+                raw ? decode_current(raw.value()) : Outcome<TransactionSequence>(raw.error());
+            if (decoded) {
+                named = decoded.value();
             } else {
-                current_problem = raw.error().message();
+                current_problem = decoded.error().message();
             }
-        }
-        std::optional<TransactionSequence> authoritative_pointer;
-        if (named.has_value() && std::binary_search(discovered.begin(), discovered.end(), *named)) {
-            authoritative_pointer = named;
-        }
+        };
+        read_pointer();
         internal::DecodeLimits probe_limits;
         probe_limits.limits = options.limits;
         probe_limits.max_bytes = options.limits.max_document_bytes + internal::kHeaderBytes + internal::kTrailerBytes;
         probe_limits.max_depth = options.limits.max_traversal_depth;
-        std::vector<TransactionSequence> candidates(discovered.rbegin(), discovered.rend());
         std::optional<LoadedGeneration> chosen;
-        std::vector<std::string> rejected;
-        for (const TransactionSequence candidate : candidates) {
-            const std::filesystem::path path = impl.generations / generation_file_name(candidate);
-            auto loaded = load_generation(path, probe_limits);
+        // A reader observes only committed generations: the one CURRENT names. The
+        // writer may retire it meanwhile, and CURRENT names another one then.
+        while (mode == StoreOpenMode::ReadOnly && named.has_value() && !chosen.has_value()) {
+            const TransactionSequence wanted = *named;
+            auto loaded = load_generation(impl.generations, wanted, probe_limits);
             if (loaded) {
                 chosen = std::move(loaded).value();
                 break;
             }
-            rejected.push_back(path.filename().string());
-            if (named.has_value() && candidate == *named) {
-                current_problem = loaded.error().message();
+            read_pointer();
+            if (named == wanted) {
+                break;
             }
+        }
+        // Newest first. The generations passed over are the damaged ones.
+        std::vector<std::string> rejected;
+        const auto reject = [&rejected, &current_problem](TransactionSequence sequence, const Error& failure) {
+            rejected.push_back(std::string(kGenerationsDirName) + "/" + generation_file_name(sequence));
+            current_problem = failure.message();
+        };
+        for (auto candidate = discovered.rbegin(); candidate != discovered.rend() && !chosen.has_value(); ++candidate) {
+            auto loaded = load_generation(impl.generations, *candidate, probe_limits);
+            if (loaded) {
+                chosen = std::move(loaded).value();
+                break;
+            }
+            if (loaded.error().code() == ErrorCode::StoreNotFound) {
+                continue;  // retired by a writer since the directory was listed
+            }
+            if (const auto failure = not_damaged(impl.generations, *candidate, loaded.error())) {
+                return *failure;
+            }
+            reject(*candidate, loaded.error());
         }
         if (!chosen.has_value()) {
             return make_error(ErrorCode::StoreRecoveryImpossible,
-                              "no generation file in " + impl.generations.string() +
+                              "no generation file in " + internal::path_text(impl.generations) +
                                   " passed integrity validation; the last reported problem was: " + current_problem);
         }
         // The decoded bounds must not exceed the configured bounds, otherwise the
@@ -641,30 +800,72 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
                               "store holds a bound larger than this configuration permits: " + mismatch);
         }
         impl.stored_limits = chosen->payload.limits;
-        if (authoritative_pointer.has_value() && *authoritative_pointer == chosen->sequence && rejected.empty()) {
+        const bool pointer_agrees = named.has_value() && *named == chosen->sequence;
+        // A commit publishes CURRENT before the metadata, so metadata that names a
+        // newer generation than the one adopted records one that is gone.
+        const bool behind_metadata = chosen->sequence.value() < meta.sequence;
+        impl.report.content_rolled_back = behind_metadata || (named.has_value() && !pointer_agrees);
+        const bool repaired = !pointer_agrees || behind_metadata || !meta_problem.empty();
+        if (repaired && !options.allow_recovery) {
+            return make_error(ErrorCode::StoreIntegrityFailed,
+                              "the store needs a repair and recovery is disabled: " +
+                                  (meta_problem.empty() ? current_problem : meta_problem));
+        }
+        if (!repaired && rejected.empty()) {
             impl.report.action = RecoveryAction::None;
             impl.report.detail = "the current-generation pointer named a generation that passed every check";
-        } else if (!authoritative_pointer.has_value()) {
-            impl.report.action = RecoveryAction::RolledBackToLastValid;
-            impl.report.detail = "the current-generation pointer could not be used (" + current_problem +
-                                 "); the newest valid generation was adopted";
-            impl.report.content_rolled_back = false;
-            impl.report.store_modified = mode != StoreOpenMode::ReadOnly && options.allow_recovery;
-        } else if (!rejected.empty() && *authoritative_pointer == chosen->sequence) {
+        } else if (!repaired) {
             impl.report.action = RecoveryAction::DamagedGenerationQuarantined;
             impl.report.detail = "a generation newer than the authoritative one failed validation: " +
                                  current_problem;
-            impl.report.store_modified = mode != StoreOpenMode::ReadOnly && options.allow_recovery;
         } else {
             impl.report.action = RecoveryAction::RolledBackToLastValid;
-            impl.report.detail = "the authoritative generation could not be trusted (" + current_problem +
-                                 "); the store was recovered to the newest valid generation";
-            impl.report.content_rolled_back = true;
-            impl.report.store_modified = mode != StoreOpenMode::ReadOnly && options.allow_recovery;
+            if (!named.has_value()) {
+                impl.report.detail = "the current-generation pointer could not be used (" + current_problem +
+                                     "); the newest valid generation was adopted";
+            } else if (*named < chosen->sequence) {
+                impl.report.detail = "a commit was interrupted before the current-generation pointer named it; "
+                                     "the newest valid generation was adopted";
+            } else if (!pointer_agrees || behind_metadata) {
+                impl.report.detail = "the authoritative generation could not be trusted (" +
+                                     (current_problem.empty() ? std::string("its file is missing") : current_problem) +
+                                     "); the store was recovered to the newest valid generation";
+            } else {
+                impl.report.detail = "the current-generation pointer named a generation that passed every check";
+            }
+            if (!meta_problem.empty()) {
+                impl.report.detail += "; the store metadata was rebuilt from it (" + meta_problem + ")";
+            }
         }
-        if (impl.report.content_rolled_back && !options.allow_recovery) {
-            return make_error(ErrorCode::StoreIntegrityFailed,
-                              "the authoritative generation is damaged and recovery is disabled: " + current_problem);
+        impl.report.store_modified = impl.report.action != RecoveryAction::None && mode != StoreOpenMode::ReadOnly;
+        if (!meta_problem.empty()) {
+            impl.meta.epoch = chosen->payload.epoch.value();
+            impl.meta.last_writer = chosen->payload.last_writer;
+            impl.meta.policy_fingerprint = chosen->payload.policy.to_canonical_string();
+            impl.meta.retained_generations = discovered.size();
+            const Outcome<void> rebuilt_policy_matches = check_policy(impl.meta.policy_fingerprint);
+            if (!rebuilt_policy_matches) {
+                return rebuilt_policy_matches.error();
+            }
+        }
+        if (options.deep_verify_all_generations) {
+            for (const TransactionSequence sequence : discovered) {
+                if (!(sequence < chosen->sequence)) {
+                    break;
+                }
+                const auto retained = load_generation(impl.generations, sequence, probe_limits);
+                if (retained || retained.error().code() == ErrorCode::StoreNotFound) {
+                    continue;
+                }
+                if (const auto failure = not_damaged(impl.generations, sequence, retained.error())) {
+                    return *failure;
+                }
+                reject(sequence, retained.error());
+                impl.report.detail += "; a retained generation failed validation: " + current_problem;
+                if (impl.report.action == RecoveryAction::None) {
+                    impl.report.action = RecoveryAction::DamagedGenerationQuarantined;
+                }
+            }
         }
         // Chain continuity: the authoritative generation names its predecessor's
         // checksum. Verifying the chain detects a CURRENT file that was edited by
@@ -678,17 +879,23 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
             // is internally consistent, so comparing the adopted generation against what was
             // recorded is the only check that can tell the difference, and the store refuses rather
             // than publishing an inventory it cannot account for.
-            const bool pointer_agrees = named.has_value() && named.value() == chosen->sequence;
-            const bool metadata_agrees = !meta_exists || meta.sequence == chosen->sequence.value();
-            if (!pointer_agrees || !metadata_agrees) {
+            // Only the metadata may lag: a writer that died between the two left it behind.
+            if (!pointer_agrees || behind_metadata) {
                 return make_error(ErrorCode::StoreIntegrityFailed,
                                   "generation ancestry was not accepted: the adopted generation " +
                                       chosen->sequence.to_string() +
                                       " is not the one the CURRENT pointer and the store metadata record");
             }
             const std::size_t max_hops = static_cast<std::size_t>(impl.stored_limits.max_retained_generations) + 2;
-            const Outcome<void> chain = verify_generation_chain(impl.generations, chosen.value(), meta.chain_floor,
-                                                                max_hops, probe_limits);
+            const std::uint64_t floor = meta_problem.empty() ? meta.chain_floor : discovered.front().value();
+            const auto current_floor = [&read_record, &meta_path]() -> std::uint64_t {
+                const Outcome<std::string> raw = read_record(meta_path, kMaxMetaBytes);
+                const Outcome<MetaRecord> record =
+                    raw ? decode_meta(raw.value()) : Outcome<MetaRecord>(raw.error());
+                return record ? record.value().chain_floor : 0;
+            };
+            const Outcome<void> chain = verify_generation_chain(impl.generations, chosen.value(), floor, max_hops,
+                                                                probe_limits, current_floor);
             if (!chain) {
                 return chain.error();
             }
@@ -698,6 +905,7 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
         impl.loaded.last_writer = chosen->payload.last_writer;
         impl.loaded.records = std::move(chosen->payload.records);
         impl.loaded.writers = std::move(chosen->payload.writers);
+        impl.remember_writers(impl.loaded.writers);
         impl.authoritative_sequence = chosen->sequence;
         impl.authoritative_crc = chosen->payload_crc;
         std::sort(rejected.begin(), rejected.end());
@@ -708,18 +916,21 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
     if (mode != StoreOpenMode::ReadOnly) {
         // Note: the assignment below happens after chosen is moved from; the
         // authoritative pointer is republished from the adopted sequence.
-        impl.meta.epoch = impl.meta.epoch + 1;
-        impl.meta.sequence = impl.loaded.sequence.value();
-        if (impl.meta.chain_floor == 0) {
-            impl.meta.chain_floor = impl.authoritative_sequence.value();
+        if (impl.meta.epoch == std::numeric_limits<std::uint64_t>::max()) {
+            return make_error(ErrorCode::CapacityExceeded, "the registry epoch counter is exhausted");
         }
-        const Outcome<void> written = internal::write_file_flushed(meta_path, encode_meta(impl.meta));
+        impl.meta.epoch = std::max(impl.meta.epoch, impl.loaded.epoch.value()) + 1;
+        impl.meta.sequence = impl.loaded.sequence.value();
+        if (impl.meta.chain_floor == 0 && !discovered.empty()) {
+            impl.meta.chain_floor = discovered.front().value();
+        }
+        const Outcome<void> written = internal::replace_file_flushed(impl.tmp, meta_path, encode_meta(impl.meta));
         if (!written) {
             return written.error();
         }
         if (impl.report.action != RecoveryAction::None) {
-            const Outcome<void> pointer_written = internal::write_file_flushed(
-                directory / std::string(kCurrentFileName), encode_current(impl.authoritative_sequence));
+            const Outcome<void> pointer_written = internal::replace_file_flushed(
+                impl.tmp, current_path, encode_current(impl.authoritative_sequence));
             if (!pointer_written) {
                 return pointer_written.error();
             }
@@ -733,7 +944,7 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
             if (staged) {
                 std::size_t removed = 0;
                 for (const std::string& name : staged.value()) {
-                    const Outcome<void> gone = internal::remove_file(impl.tmp / name);
+                    const Outcome<void> gone = internal::remove_file(impl.tmp / internal::path_from_text(name));
                     if (gone) {
                         ++removed;
                     }
@@ -741,6 +952,9 @@ Outcome<std::shared_ptr<Store>> Store::open(const std::filesystem::path& directo
                 if (removed > 0) {
                     impl.report.detail += "; removed " + std::to_string(removed) +
                                           " staging file(s) left by an interrupted commit";
+                    if (impl.report.action == RecoveryAction::None) {
+                        impl.report.action = RecoveryAction::RemovedOrphanTemporaries;
+                    }
                     impl.report.store_modified = true;
                 }
             }
@@ -857,12 +1071,16 @@ Outcome<AuthorityToken> Store::grant(const WriterId& writer, const AuthorityOpti
     token.writer_ = writer;
     token.generation_ = impl_->next_grant;
     token.epoch_ = RegistryEpoch(impl_->meta.epoch);
+    token.issuer_ = impl_->issuer;
     token.reason_ = options.reason;
     if (options.ttl_nanos.has_value()) {
         if (*options.ttl_nanos <= 0) {
             return make_error(ErrorCode::InvalidInput, "authority lifetime must be a positive duration");
         }
         const Timestamp now = SystemClock{}.now();
+        if (*options.ttl_nanos > std::numeric_limits<std::int64_t>::max() - std::max<std::int64_t>(now.unix_nanos(), 0)) {
+            return make_error(ErrorCode::InvalidInput, "authority lifetime extends beyond the representable range");
+        }
         const auto expiry = Timestamp::create(now.unix_nanos() + *options.ttl_nanos);
         if (!expiry.has_value()) {
             return make_error(ErrorCode::InvalidInput, "authority lifetime extends beyond the representable range");
@@ -890,7 +1108,7 @@ Outcome<void> Store::revoke(const AuthorityToken& token) {
     }
     std::lock_guard<std::mutex> guard(impl_->mutex);
     const auto found = impl_->grants.find(token.writer().text() + "#" + token.generation().to_string());
-    if (found != impl_->grants.end()) {
+    if (found != impl_->grants.end() && token.issuer() == impl_->issuer) {
         impl_->grants.erase(found);
     }
     // Revoking an unknown or already-revoked grant is a no-op: the grant is not
@@ -906,7 +1124,7 @@ bool Store::is_token_live(const AuthorityToken& token) const {
     if (!impl_->is_open || impl_->read_only() || !token.is_present()) {
         return false;
     }
-    if (token.epoch().value() != impl_->meta.epoch) {
+    if (token.epoch().value() != impl_->meta.epoch || token.issuer() != impl_->issuer) {
         return false;
     }
     const auto found = impl_->grants.find(token.writer().text() + "#" + token.generation().to_string());
@@ -925,12 +1143,8 @@ std::optional<MutationSequence> Store::writer_high_water(const WriterId& writer)
         return std::nullopt;
     }
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    for (const internal::StoredWriter& stored : impl_->loaded.writers) {
-        if (stored.writer == writer) {
-            return stored.high_water;
-        }
-    }
-    return std::nullopt;
+    const auto found = impl_->high_water.find(writer.text());
+    return found == impl_->high_water.end() ? std::nullopt : std::optional<MutationSequence>(found->second);
 }
 
 Outcome<void> Store::close() {
@@ -977,6 +1191,13 @@ Outcome<TransactionSequence> StoreAccess::commit(Store& store, internal::StorePa
     if (!impl.authoritative_sequence.is_zero() && !(impl.authoritative_sequence < next)) {
         return make_error(ErrorCode::InternalInvariantViolation,
                           "reserved transaction sequence does not advance past the published sequence");
+    }
+    const Outcome<std::vector<std::string>> orphans = internal::list_files(impl.tmp);
+    if (orphans && orphans.value().size() > impl.stored_limits.max_orphan_temporaries) {
+        return make_error(ErrorCode::CapacityExceeded,
+                          std::to_string(orphans.value().size()) +
+                              " staging files of interrupted commits are left, more than max_orphan_temporaries "
+                              "permits; open the store with clean_orphan_temporaries to remove them");
     }
     payload.sequence = next;
     payload.epoch = RegistryEpoch(impl.meta.epoch);
@@ -1035,6 +1256,20 @@ Outcome<TransactionSequence> StoreAccess::commit(Store& store, internal::StorePa
         }
     }
     const std::filesystem::path destination = impl.generations / generation_file_name(next);
+    // A file that already has this name is a damaged generation that recovery
+    // passed over. It stays beside the new one, so the fault can be investigated.
+    for (std::uint32_t attempt = 0; internal::is_regular_file(destination); ++attempt) {
+        std::filesystem::path aside = destination;
+        aside += attempt == 0 ? std::string(".damaged") : ".damaged-" + std::to_string(attempt);
+        if (internal::is_regular_file(aside)) {
+            continue;
+        }
+        const Outcome<void> kept = internal::publish_replace(destination, aside);
+        if (!kept) {
+            (void)internal::remove_file(staged.value());
+            return kept.error();
+        }
+    }
     const Outcome<void> published = internal::publish_replace(staged.value(), destination);
     if (!published) {
         (void)internal::remove_file(staged.value());
@@ -1042,17 +1277,25 @@ Outcome<TransactionSequence> StoreAccess::commit(Store& store, internal::StorePa
     }
     // Publish the pointer. Until this write is durable the previous generation
     // remains authoritative, so a failure here leaves the store unchanged.
-    const Outcome<void> pointed =
-        internal::write_file_flushed(impl.root / std::string(kCurrentFileName), encode_current(next));
+    const Outcome<void> pointed = internal::replace_file_flushed(
+        impl.tmp, impl.root / std::string(kCurrentFileName), encode_current(next));
     if (!pointed) {
         // The generation published above must not stay behind: an open adopts the
         // newest valid generation, so it would bring this failed commit back.
-        (void)internal::remove_file(destination);
+        if (!internal::remove_file(destination)) {
+            (void)internal::publish_replace(destination, staged.value());
+        }
         return pointed.error();
     }
+    // From here on the commit stands: CURRENT names the new generation. What
+    // follows is bookkeeping, and the next commit or open makes up for it.
+    impl.authoritative_sequence = next;
+    impl.authoritative_crc = payload_crc;
+    impl.remember_writers(payload.writers);
     impl.meta.sequence = next.value();
     impl.meta.last_writer = writer.text();
     impl.meta.policy_fingerprint = payload.policy.to_canonical_string();
+    std::vector<TransactionSequence> retired;
     const Outcome<std::vector<std::string>> names = internal::list_files(impl.generations);
     if (names) {
         std::vector<TransactionSequence> sequences;
@@ -1065,36 +1308,22 @@ Outcome<TransactionSequence> StoreAccess::commit(Store& store, internal::StorePa
         std::sort(sequences.begin(), sequences.end());
         const std::size_t keep = std::max<std::size_t>(2, impl.stored_limits.max_retained_generations);
         if (sequences.size() > keep) {
-            const std::size_t remove_count = sequences.size() - keep;
-            for (std::size_t index = 0; index < remove_count; ++index) {
-                const TransactionSequence victim = sequences[index];
-                if (!(victim < next)) {
-                    break;
-                }
-                const Outcome<void> removed = internal::remove_file(impl.generations / generation_file_name(victim));
-                if (removed) {
-                    impl.meta.chain_floor = std::max(impl.meta.chain_floor, victim.value());
-                }
-            }
+            const auto first_kept = sequences.end() - static_cast<std::ptrdiff_t>(keep);
+            retired.assign(sequences.begin(), first_kept);
+            impl.meta.chain_floor = std::max(impl.meta.chain_floor, first_kept->value());
         }
         impl.meta.retained_generations = static_cast<std::uint64_t>(std::min<std::size_t>(sequences.size(), keep));
     }
-    const Outcome<void> meta_written =
-        internal::write_file_flushed(impl.root / std::string(kMetaFileName), encode_meta(impl.meta));
-    if (!meta_written) {
-        // The generation is published and CURRENT names it, so the store remains
-        // readable and authoritative. Report the metadata lag rather than
-        // pretending the commit failed.
-        return make_error(ErrorCode::StorePublishFailed,
-                          "generation published but store metadata could not be updated: " +
-                              meta_written.error().message());
+    // The floor is recorded before the generations below it go, so the recorded
+    // ancestry never leads to a file that was removed on purpose.
+    const Outcome<void> meta_written = internal::replace_file_flushed(
+        impl.tmp, impl.root / std::string(kMetaFileName), encode_meta(impl.meta));
+    if (meta_written) {
+        for (const TransactionSequence victim : retired) {
+            (void)internal::remove_file(impl.generations / generation_file_name(victim));
+        }
     }
-    const Outcome<void> synced = internal::sync_directory(impl.root);
-    if (!synced) {
-        return synced.error();
-    }
-    impl.authoritative_sequence = next;
-    impl.authoritative_crc = payload_crc;
+    (void)internal::sync_directory(impl.root);
     return next;
 }
 const StoreLoadedState& StoreAccess::loaded_state(const Store& store) {

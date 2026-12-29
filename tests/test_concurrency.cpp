@@ -239,7 +239,7 @@ AR_TEST(concurrency, closing_with_work_in_flight_does_not_deadlock_or_publish) {
     std::atomic<std::uint64_t> accepted{0};
     std::atomic<std::uint64_t> refused{0};
     std::thread writer([&registry, &proceed, &accepted, &refused] {
-        auto session = registry.open_writer(writer("shutdown-writer"));
+        auto session = registry.open_writer(asset_test::writer("shutdown-writer"));
         if (!session) {
             return;
         }

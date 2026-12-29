@@ -9,21 +9,44 @@
 // the store read-only and take no lock, so inspection cannot disturb a running
 // writer.
 
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "asset_registry/asset_registry.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -90,6 +113,64 @@ using namespace asset_registry;
     return result;
 }
 
+/// The program's texts are UTF-8 on every platform, so a path is built from UTF-8 and shown
+/// as UTF-8. On Windows the narrow path functions would use the system code page instead and
+/// lose every character outside it.
+[[nodiscard]] std::filesystem::path path_from_text(const std::string& text) {
+#ifdef _WIN32
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(text.c_str()));
+#else
+    return std::filesystem::path(text);
+#endif
+}
+
+[[nodiscard]] std::string text_from_path(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.c_str()), text.size());
+#else
+    return path.string();
+#endif
+}
+
+/// The command line as UTF-8, or nothing when it holds text that is not valid.
+[[nodiscard]] std::optional<std::vector<std::string>> command_line(int argc, char** argv) {
+    std::vector<std::string> words;
+#ifdef _WIN32
+    // The narrow arguments went through the system code page, where a character it does not
+    // know has become '?': the name of an asset would be stored as question marks.
+    (void)argc;
+    (void)argv;
+    int count = 0;
+    wchar_t** wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+    if (wide == nullptr) {
+        return std::nullopt;
+    }
+    bool valid = true;
+    for (int index = 0; index < count && valid; ++index) {
+        const int bytes =
+            ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, nullptr, 0, nullptr, nullptr);
+        valid = bytes > 0;
+        if (valid) {
+            std::string word(static_cast<std::size_t>(bytes), '\0');
+            (void)::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1, word.data(), bytes, nullptr,
+                                        nullptr);
+            word.pop_back();
+            words.push_back(std::move(word));
+        }
+    }
+    (void)::LocalFree(wide);
+    if (!valid) {
+        return std::nullopt;
+    }
+#else
+    for (int index = 0; index < argc; ++index) {
+        words.emplace_back(argv[index]);
+    }
+#endif
+    return words;
+}
+
 int g_exit_code = 0;
 
 void print_error(const Error& error) {
@@ -100,6 +181,12 @@ void print_error(const Error& error) {
 void fail(std::string_view message) {
     std::fprintf(stderr, "error: %.*s\n", static_cast<int>(message.size()), message.data());
     g_exit_code = 2;
+}
+
+/// Reports an operation that was asked for correctly and could not be carried out.
+void refuse(std::string_view message) {
+    std::fprintf(stderr, "error: %.*s\n", static_cast<int>(message.size()), message.data());
+    g_exit_code = 1;
 }
 
 struct Arguments {
@@ -138,85 +225,251 @@ void print_usage() {
         "  verify                integrity audit, conflict audit, and lineage check\n"
         "  states                the lifecycle and installation transition tables\n"
         "  classes               the asset class tokens\n"
-        "  export                canonical JSON document (--out <file> to write it)\n"
+        "  export                canonical JSON document (--out <file> to write it,\n"
+        "                        --format canonical_json, compact_json, or\n"
+        "                        newline_delimited_json)\n"
         "  limits                the configured bounds and their defaults\n"
         "\n"
         "mutation (requires --writer, and refuses exactly what the library refuses):\n"
         "  register <file>       register one asset from a canonical JSON record\n"
         "  set-metadata <id>     patch metadata (--name, --owner, --site, --notes,\n"
-        "                        --label key=value, --remove-label key)\n"
+        "                        --label key=value, --remove-label key,\n"
+        "                        --clear-owner)\n"
         "  set-state <id>        transition state (--lifecycle, --installation)\n"
         "  attach <id>           attach a reference (--capability, --location, --rack,\n"
         "                        --external kind/id, --evidence)\n"
         "  detach <id>           detach a reference (same target options)\n"
         "  link-replacement <id> record that this asset supersedes --predecessor\n"
+        "                        (--cause, --note)\n"
         "\n"
         "common options:\n"
         "  --writer <name>       writer identity; required for every mutation\n"
         "  --idempotency-key <k> makes a mutation retry-safe\n"
         "  --reason <text>       recorded in provenance\n"
-        "  --expect-revision <n> or 'any'; refuses a stale mutation\n"
-        "  --json                machine-readable output where supported\n"
+        "  --expect-revision <n> or 'any'; refuses a stale mutation (every <id> command)\n"
+        "  --json                machine-readable output (list)\n"
         "  --limit <n>           maximum records listed (default 100)\n"
-        "  --count <n>           number of imported assets to report (verify)\n"
+        "\n"
+        "an option a command does not read, and one given twice, is refused; a value that\n"
+        "starts with -- is written --option=value\n"
         "\n"
         "exit codes: 0 success, 1 the operation was refused, 2 usage error\n");
 }
 
-[[nodiscard]] std::optional<Arguments> parse_arguments(int argc, char** argv) {
+/// What one command reads: the number of words after the store directory, and its options.
+struct CommandShape {
+    std::string_view command;
+    std::size_t operands;
+    std::vector<std::string_view> options;
+};
+
+[[nodiscard]] const CommandShape* find_command(std::string_view command) {
+    static const std::vector<CommandShape> kShapes = {
+        {"info", 0, {}},
+        {"list", 0, {"limit", "json"}},
+        {"show", 1, {}},
+        {"lineage", 1, {}},
+        {"verify", 0, {}},
+        {"states", 0, {}},
+        {"classes", 0, {}},
+        {"export", 0, {"out", "format"}},
+        {"limits", 0, {}},
+        {"register", 1, {"writer", "idempotency-key", "reason"}},
+        {"set-metadata", 1,
+         {"writer", "idempotency-key", "reason", "expect-revision", "name", "owner", "clear-owner", "site", "notes",
+          "label", "remove-label"}},
+        {"set-state", 1, {"writer", "idempotency-key", "reason", "expect-revision", "lifecycle", "installation"}},
+        {"attach", 1,
+         {"writer", "idempotency-key", "reason", "expect-revision", "capability", "location", "rack", "external",
+          "evidence"}},
+        {"detach", 1,
+         {"writer", "idempotency-key", "reason", "expect-revision", "capability", "location", "rack", "external",
+          "evidence"}},
+        {"link-replacement", 1,
+         {"writer", "idempotency-key", "reason", "expect-revision", "predecessor", "cause", "note"}},
+    };
+    for (const CommandShape& shape : kShapes) {
+        if (shape.command == command) {
+            return &shape;
+        }
+    }
+    return nullptr;
+}
+
+/// Reads the command line. A word the command does not read is refused: ignoring it would
+/// carry out something other than what was written, for example a mutation without the
+/// revision check its author misspelled.
+[[nodiscard]] std::optional<Arguments> parse_arguments(const std::vector<std::string>& words) {
     Arguments arguments;
-    arguments.command = argv[1];
-    arguments.directory = argv[2];
-    for (int index = 3; index < argc; ++index) {
-        const std::string_view token(argv[index]);
+    arguments.command = words[1];
+    const CommandShape* shape = find_command(arguments.command);
+    if (shape == nullptr) {
+        fail("unrecognised command: " + arguments.command + " (run with --help for usage)");
+        return std::nullopt;
+    }
+    if (words.size() < 3) {
+        fail("usage: asset-registry " + arguments.command + " <store-directory> [options] (run with --help for usage)");
+        return std::nullopt;
+    }
+    arguments.directory = words[2];
+    for (std::size_t index = 3; index < words.size(); ++index) {
+        const std::string_view token(words[index]);
         if (token.rfind("--", 0) != 0) {
+            if (arguments.positional.size() == shape->operands) {
+                fail("unexpected argument: " + words[index]);
+                return std::nullopt;
+            }
             arguments.positional.emplace_back(token);
             continue;
         }
         const std::size_t equals = token.find('=');
-        if (equals != std::string_view::npos) {
-            arguments.options.emplace(std::string(token.substr(2, equals - 2)), std::string(token.substr(equals + 1)));
-            continue;
+        const std::string name(token.substr(2, equals == std::string_view::npos ? equals : equals - 2));
+        if (std::find(shape->options.begin(), shape->options.end(), name) == shape->options.end()) {
+            fail(arguments.command + " has no option --" + name);
+            return std::nullopt;
         }
-        const std::string name(token.substr(2));
-        if (name == "json") {
+        if (arguments.flag(name)) {
+            fail("option --" + name + " is given more than once");
+            return std::nullopt;
+        }
+        if (name == "json" || name == "clear-owner") {
+            if (equals != std::string_view::npos) {
+                fail("option --" + name + " takes no value");
+                return std::nullopt;
+            }
             arguments.options.emplace(name, "true");
             continue;
         }
-        if (index + 1 >= argc) {
+        if (equals != std::string_view::npos) {
+            arguments.options.emplace(name, std::string(token.substr(equals + 1)));
+            continue;
+        }
+        if (index + 1 >= words.size() || words[index + 1].rfind("--", 0) == 0) {
             fail("option --" + name + " requires a value");
             return std::nullopt;
         }
-        arguments.options.emplace(name, argv[index + 1]);
+        arguments.options.emplace(name, words[index + 1]);
         ++index;
     }
     return arguments;
 }
 
+/// The policy whose canonical rendering is `fingerprint`. The rendering is the only public
+/// form in which a store names its policy, and a policy is nine rules of two values each.
+[[nodiscard]] std::optional<RegistryPolicy> policy_from_fingerprint(const std::string& fingerprint) {
+    for (unsigned bits = 0; bits < 512U; ++bits) {
+        const auto rule = [bits](unsigned index) { return ((bits >> index) & 1U) != 0U; };
+        RegistryPolicy policy;
+        policy.serial_collision =
+            rule(0) ? SerialCollisionPolicy::AllowReplacementOfTerminal : SerialCollisionPolicy::Reject;
+        policy.identity_reuse = rule(1) ? IdentityReusePolicy::AllowAfterTerminal : IdentityReusePolicy::Forbid;
+        policy.model_conflict = rule(2) ? ModelConflictPolicy::Reject : ModelConflictPolicy::Report;
+        policy.revision_check = rule(3) ? RevisionCheckPolicy::RecordOnly : RevisionCheckPolicy::Enforce;
+        policy.consistency.require_installed_for_active = rule(4);
+        policy.consistency.require_installed_for_maintenance = rule(5);
+        policy.consistency.require_staged_for_provisioned = rule(6);
+        policy.consistency.require_terminal_for_superseded = rule(7);
+        policy.require_terminal_before_supersede = rule(8);
+        if (policy.to_canonical_string() == fingerprint) {
+            return policy;
+        }
+    }
+    return std::nullopt;
+}
+
+/// Opens the store under the policy it was written with. Opened under the default policy, a
+/// store with other rules would be judged by rules it does not have, and the next mutation
+/// would replace its policy.
+[[nodiscard]] Outcome<std::shared_ptr<AssetRegistry>> open_store(const std::string& directory, StoreOpenMode mode,
+                                                                 StoreOpenOptions options, RecoveryReport& report) {
+    const std::filesystem::path path = path_from_text(directory);
+    options.require_policy_match = true;
+    auto registry = AssetRegistry::open(path, mode, options, report);
+    if (registry || registry.error().code() != ErrorCode::InvalidConfiguration) {
+        return registry;
+    }
+    RecoveryReport ignored;
+    const auto reader = AssetRegistry::open(path, StoreOpenMode::ReadOnly, StoreOpenOptions{}, ignored);
+    if (!reader) {
+        return reader.error();
+    }
+    const auto policy = policy_from_fingerprint(reader.value()->store()->metadata().policy_fingerprint);
+    if (!policy.has_value()) {
+        return registry;
+    }
+    options.policy = *policy;
+    return AssetRegistry::open(path, mode, options, report);
+}
+
+/// Says on the error stream that the answer comes from an older or repaired state.
+void report_recovery(const RecoveryReport& report) {
+    if (report.action == RecoveryAction::RolledBackToLastValid ||
+        report.action == RecoveryAction::DamagedGenerationQuarantined) {
+        std::fprintf(stderr, "warning: %s\n", report.detail.c_str());
+    }
+}
+
 /// Opens the store read-only. A read-only open takes no lock, publishes no epoch,
 /// and can run alongside a writer.
 [[nodiscard]] std::shared_ptr<AssetRegistry> open_read_only(const std::string& directory, RecoveryReport& report) {
-    StoreOpenOptions options;
-    auto registry = AssetRegistry::open(directory, StoreOpenMode::ReadOnly, options, report);
+    auto registry = open_store(directory, StoreOpenMode::ReadOnly, StoreOpenOptions{}, report);
     if (!registry) {
         print_error(registry.error());
         return nullptr;
     }
+    report_recovery(report);
     return registry.value();
 }
 
 /// Opens the store for reading and writing and arms one writer. The writer's
 /// sequence continues from the recorded high-water mark for that identity, so a
-/// reissued command is recognised as a retry rather than applied twice.
-[[nodiscard]] std::shared_ptr<AssetRegistry> open_writer_store(const std::string& directory,
+/// command reissued with its idempotency key is recognised as a retry rather than
+/// applied twice. Only a registration creates a store: every other mutation needs an
+/// asset, and a mistyped directory must not become an empty store.
+[[nodiscard]] std::shared_ptr<AssetRegistry> open_writer_store(const std::string& directory, StoreOpenMode mode,
                                                                RecoveryReport& report) {
-    StoreOpenOptions options;
-    auto registry = AssetRegistry::open(directory, StoreOpenMode::CreateIfMissing, options, report);
+    auto registry = open_store(directory, mode, StoreOpenOptions{}, report);
     if (!registry) {
         print_error(registry.error());
         return nullptr;
     }
+    report_recovery(report);
     return registry.value();
+}
+
+/// The writer a mutation is attributed to. Checked before the store is opened, so that a
+/// command without one leaves the store untouched.
+[[nodiscard]] std::optional<WriterId> parse_writer(const Arguments& arguments) {
+    const std::string writer_name = arguments.option_or("writer", "");
+    if (writer_name.empty()) {
+        fail("mutations require --writer <name> so the change is attributed and fenced");
+        return std::nullopt;
+    }
+    const auto writer_id = WriterId::create(writer_name);
+    if (!writer_id.has_value()) {
+        fail("--writer is not a valid writer identity");
+        return std::nullopt;
+    }
+    return *writer_id;
+}
+
+/// The envelope of mutation number `step` (counted from zero) of this command. A command
+/// repeated with the key it carried before presents the sequence recorded for that key, so
+/// the registry replays the recorded outcome; anything else presents the next sequence.
+[[nodiscard]] MutationEnvelope envelope_for(const AssetRegistry& registry, WriterSession& session,
+                                            const Arguments& arguments, std::size_t step) {
+    const auto key = arguments.option("idempotency-key");
+    if (key.has_value()) {
+        const std::vector<MutationSequence> recorded = registry.recorded_sequences(session.writer(), *key);
+        if (step < recorded.size()) {
+            MutationEnvelope envelope;
+            envelope.sequence = recorded[step];
+            envelope.idempotency_key = key;
+            envelope.reason = arguments.option_or("reason", "");
+            return envelope;
+        }
+    }
+    return session.advance(key, arguments.option_or("reason", ""));
 }
 
 [[nodiscard]] std::optional<AssetId> parse_identifier(std::string_view text) {
@@ -234,7 +487,7 @@ void print_usage() {
         return RevisionExpectation{};
     }
     const auto parsed = AssetRevision::parse(*value);
-    if (!parsed.has_value()) {
+    if (!parsed.has_value() || parsed->is_zero()) {
         fail("--expect-revision must be a canonical positive integer or 'any'");
         return std::nullopt;
     }
@@ -246,19 +499,13 @@ void print_usage() {
 void run_mutation(const Arguments& arguments,
                   const std::function<Outcome<MutationResult>(AssetRegistry&, WriterSession&,
                                                               const MutationEnvelope&)>& operation) {
-    RecoveryReport report;
-    auto registry = open_writer_store(arguments.directory, report);
-    if (registry == nullptr) {
-        return;
-    }
-    const std::string writer_name = arguments.option_or("writer", "");
-    if (writer_name.empty()) {
-        fail("mutations require --writer <name> so the change is attributed and fenced");
-        return;
-    }
-    const auto writer_id = WriterId::create(writer_name);
+    const auto writer_id = parse_writer(arguments);
     if (!writer_id.has_value()) {
-        fail("--writer is not a valid writer identity");
+        return;
+    }
+    RecoveryReport report;
+    auto registry = open_writer_store(arguments.directory, StoreOpenMode::ReadWrite, report);
+    if (registry == nullptr) {
         return;
     }
     auto session = registry->open_writer(*writer_id);
@@ -267,7 +514,7 @@ void run_mutation(const Arguments& arguments,
         return;
     }
     WriterSession armed = session.value();
-    MutationEnvelope envelope = armed.advance(arguments.option("idempotency-key"), arguments.option_or("reason", ""));
+    const MutationEnvelope envelope = envelope_for(*registry, armed, arguments, 0);
     auto result = operation(*registry, armed, envelope);
     if (!result) {
         print_error(result.error());
@@ -291,7 +538,7 @@ void command_info(const Arguments& arguments) {
     const Snapshot snapshot = registry->snapshot();
     const InventorySummary summary = snapshot.summary();
     const StoreMetadata metadata = registry->store() != nullptr ? registry->store()->metadata() : StoreMetadata{};
-    std::printf("store:              %s\n", std::filesystem::absolute(arguments.directory).string().c_str());
+    std::printf("store:              %s\n", text_from_path(std::filesystem::absolute(path_from_text(arguments.directory))).c_str());
     std::printf("store format:       %s\n", metadata.format_version.to_string().c_str());
     std::printf("registry epoch:     %s\n", snapshot.epoch().to_string().c_str());
     std::printf("published sequence: %s\n", snapshot.published_sequence().to_string().c_str());
@@ -314,6 +561,10 @@ void command_info(const Arguments& arguments) {
         std::printf("generations kept:   %u\n", registry->store()->retained_generation_count());
     }
     std::printf("policy fingerprint: %s\n", snapshot.policy().to_canonical_string().c_str());
+    const RegistryLimits& bounds = registry->limits();
+    std::printf("bounds:             max_assets=%llu max_registry_bytes=%llu max_retained_generations=%u (see limits)\n",
+                static_cast<unsigned long long>(bounds.max_assets),
+                static_cast<unsigned long long>(bounds.max_registry_bytes), bounds.max_retained_generations);
     (void)registry->close();
 }
 
@@ -335,11 +586,13 @@ void command_list(const Arguments& arguments) {
         limit = static_cast<std::size_t>(*parsed);
     }
     std::size_t shown = 0;
+    // The machine-readable form is one JSON object per line and nothing else.
+    std::FILE* const remarks = arguments.flag("json") ? stderr : stdout;
     const std::vector<AssetView> records = snapshot.records();
     for (const AssetView& view : records) {
         if (shown >= limit) {
-            std::printf("... %llu more record(s) not shown; raise --limit to see them\n",
-                        static_cast<unsigned long long>(records.size() - shown));
+            std::fprintf(remarks, "... %llu more record(s) not shown; raise --limit to see them\n",
+                         static_cast<unsigned long long>(records.size() - shown));
             break;
         }
         if (arguments.flag("json")) {
@@ -362,7 +615,7 @@ void command_list(const Arguments& arguments) {
         }
         ++shown;
     }
-    std::printf("%llu record(s); %zu shown\n", static_cast<unsigned long long>(records.size()), shown);
+    std::fprintf(remarks, "%llu record(s); %zu shown\n", static_cast<unsigned long long>(records.size()), shown);
     (void)registry->close();
 }
 
@@ -383,7 +636,7 @@ void command_show(const Arguments& arguments) {
     const Snapshot snapshot = registry->snapshot();
     const auto view = snapshot.find(*identifier);
     if (!view.has_value()) {
-        fail("asset is not present in this store: " + identifier->to_string());
+        refuse("asset is not present in this store: " + identifier->to_string());
         (void)registry->close();
         return;
     }
@@ -486,15 +739,50 @@ void command_lineage(const Arguments& arguments) {
     (void)registry->close();
 }
 
+/// What the open for an audit found wrong with the store files, empty when nothing is.
+[[nodiscard]] std::string file_finding(const Outcome<std::shared_ptr<AssetRegistry>>& opened,
+                                       const RecoveryReport& report) {
+    if (!opened) {
+        return opened.error().to_string();
+    }
+    if (report.action != RecoveryAction::None) {
+        return report.detail;
+    }
+    if (!opened.value()->published_sequence().is_zero() && opened.value()->store()->retained_generations().empty()) {
+        return "the store has published transaction " + opened.value()->published_sequence().to_string() +
+               ", and no generation file is left";
+    }
+    return std::string();
+}
+
 void command_verify(const Arguments& arguments) {
     RecoveryReport report;
-    auto registry = open_read_only(arguments.directory, report);
-    if (registry == nullptr) {
+    StoreOpenOptions options;
+    options.deep_verify_all_generations = true;
+    options.deep_verify_chain = true;
+    auto opened = open_store(arguments.directory, StoreOpenMode::ReadOnly, options, report);
+    std::string finding = file_finding(opened, report);
+    // A writer may commit while the files are read, and then two of them do not belong
+    // together for a moment. Damage is what a second look finds unchanged.
+    for (int look = 0; look < 20 && !finding.empty(); ++look) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        report = RecoveryReport{};
+        opened = open_store(arguments.directory, StoreOpenMode::ReadOnly, options, report);
+        const std::string again = file_finding(opened, report);
+        const bool unchanged = again == finding;
+        finding = again;
+        if (unchanged) {
+            break;
+        }
+    }
+    if (!opened) {
+        print_error(opened.error());
         return;
     }
+    const std::shared_ptr<AssetRegistry> registry = opened.value();
     const Snapshot snapshot = registry->snapshot();
     const ConflictReport conflicts = snapshot.audit_conflicts();
-    std::printf("store:                 %s\n", std::filesystem::absolute(arguments.directory).string().c_str());
+    std::printf("store:                 %s\n", text_from_path(std::filesystem::absolute(path_from_text(arguments.directory))).c_str());
     std::printf("recovery action:       %s\n", std::string(to_string(report.action)).c_str());
     std::printf("recovery modified:     %s\n", report.store_modified ? "yes" : "no");
     std::printf("content rolled back:   %s\n", report.content_rolled_back ? "yes" : "no");
@@ -517,7 +805,13 @@ void command_verify(const Arguments& arguments) {
         }
     }
     std::printf("lineage failures:      %zu\n", chain_failures);
-    const bool clean = conflicts.clean() && chain_failures == 0;
+    if (!finding.empty()) {
+        std::printf("store files:           %s\n", finding.c_str());
+        for (const std::string& name : report.affected_files) {
+            std::printf("affected file:         %s\n", name.c_str());
+        }
+    }
+    const bool clean = conflicts.clean() && chain_failures == 0 && finding.empty();
     std::printf("result:                %s\n", clean ? "consistent" : "INCONSISTENT");
     if (!clean) {
         g_exit_code = 1;
@@ -570,29 +864,118 @@ void command_classes(const Arguments&) {
     std::printf("%-32s %s\n", "unknown", "(rejected at registration; never stored)");
 }
 
-void command_limits(const Arguments&) {
-    const RegistryLimits& limits = default_limits();
-    std::printf("max_assets=%llu\n", static_cast<unsigned long long>(limits.max_assets));
-    std::printf("max_references_per_asset=%u\n", limits.max_references_per_asset);
-    std::printf("max_labels_per_asset=%u\n", limits.max_labels_per_asset);
-    std::printf("max_label_value_bytes=%zu\n", limits.max_label_value_bytes);
-    std::printf("max_provenance_per_asset=%u\n", limits.max_provenance_per_asset);
-    std::printf("max_generations_per_asset=%u\n", limits.max_generations_per_asset);
-    std::printf("max_display_name_bytes=%zu\n", limits.max_display_name_bytes);
-    std::printf("max_document_bytes=%llu\n", static_cast<unsigned long long>(limits.max_document_bytes));
-    std::printf("max_import_records=%u\n", limits.max_import_records);
-    std::printf("max_export_records=%u\n", limits.max_export_records);
-    std::printf("max_registry_bytes=%llu\n", static_cast<unsigned long long>(limits.max_registry_bytes));
-    std::printf("max_idempotency_records_per_writer=%u\n", limits.max_idempotency_records_per_writer);
-    std::printf("max_tracked_writers=%u\n", limits.max_tracked_writers);
-    std::printf("max_orphan_temporaries=%u\n", limits.max_orphan_temporaries);
-    std::printf("max_retained_generations=%u\n", limits.max_retained_generations);
-    std::printf("max_traversal_depth=%u\n", limits.max_traversal_depth);
+void print_bound(const char* name, unsigned long long configured, unsigned long long fallback) {
+    if (configured == fallback) {
+        std::printf("%s=%llu\n", name, configured);
+    } else {
+        std::printf("%s=%llu (default %llu)\n", name, configured, fallback);
+    }
+}
+
+void command_limits(const Arguments& arguments) {
+    RecoveryReport report;
+    auto registry = open_read_only(arguments.directory, report);
+    if (registry == nullptr) {
+        return;
+    }
+    const RegistryLimits& limits = registry->limits();
+    const RegistryLimits& defaults = default_limits();
+    print_bound("max_assets", limits.max_assets, defaults.max_assets);
+    print_bound("max_references_per_asset", limits.max_references_per_asset, defaults.max_references_per_asset);
+    print_bound("max_labels_per_asset", limits.max_labels_per_asset, defaults.max_labels_per_asset);
+    print_bound("max_label_value_bytes", limits.max_label_value_bytes, defaults.max_label_value_bytes);
+    print_bound("max_provenance_per_asset", limits.max_provenance_per_asset, defaults.max_provenance_per_asset);
+    print_bound("max_generations_per_asset", limits.max_generations_per_asset, defaults.max_generations_per_asset);
+    print_bound("max_display_name_bytes", limits.max_display_name_bytes, defaults.max_display_name_bytes);
+    print_bound("max_document_bytes", limits.max_document_bytes, defaults.max_document_bytes);
+    print_bound("max_import_records", limits.max_import_records, defaults.max_import_records);
+    print_bound("max_export_records", limits.max_export_records, defaults.max_export_records);
+    print_bound("max_registry_bytes", limits.max_registry_bytes, defaults.max_registry_bytes);
+    print_bound("max_idempotency_records_per_writer", limits.max_idempotency_records_per_writer,
+                defaults.max_idempotency_records_per_writer);
+    print_bound("max_tracked_writers", limits.max_tracked_writers, defaults.max_tracked_writers);
+    print_bound("max_orphan_temporaries", limits.max_orphan_temporaries, defaults.max_orphan_temporaries);
+    print_bound("max_retained_generations", limits.max_retained_generations, defaults.max_retained_generations);
+    print_bound("max_traversal_depth", limits.max_traversal_depth, defaults.max_traversal_depth);
     std::printf("max_lineage_depth=%zu\n", limits::kMaxLineageDepth);
     std::printf("max_lineage_fanout=%zu\n", limits::kMaxLineageFanout);
+    (void)registry->close();
+}
+
+/// True when writing `file` would put it into the store directory or below it.
+[[nodiscard]] bool lies_inside(const std::filesystem::path& file, const std::filesystem::path& directory) {
+    std::error_code error;
+    const std::filesystem::path full = std::filesystem::absolute(file, error);
+    const std::filesystem::path resolved = std::filesystem::weakly_canonical(full, error);
+    std::filesystem::path folder = (resolved.empty() ? full : resolved).parent_path();
+    for (;;) {
+        if (std::filesystem::equivalent(folder, directory, error)) {
+            return true;
+        }
+        const std::filesystem::path above = folder.parent_path();
+        if (above.empty() || above == folder) {
+            return false;
+        }
+        folder = above;
+    }
+}
+
+/// Writes `text` and answers whether every byte reached the file.
+[[nodiscard]] bool write_whole(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+    stream.close();
+    return !stream.fail();
+}
+
+/// Puts the document at `target` in one step: written beside it first, it replaces a file of
+/// an earlier export only when it is complete. False leaves an existing file as it was.
+[[nodiscard]] bool write_output_file(const std::filesystem::path& target, const std::string& text) {
+    std::error_code error;
+    const std::filesystem::file_status status = std::filesystem::status(target, error);
+    std::filesystem::path destination = target;
+    if (std::filesystem::exists(status)) {
+        if (!std::filesystem::is_regular_file(status)) {
+            // A pipe or a device takes the bytes; it is never replaced by a file.
+            return write_whole(target, text);
+        }
+        const std::filesystem::path resolved = std::filesystem::canonical(target, error);
+        if (!error) {
+            destination = resolved;
+        }
+        // A file that must not be written to is not replaced either.
+        const std::ofstream probe(destination, std::ios::binary | std::ios::app);
+        if (!probe) {
+            return false;
+        }
+    }
+#ifdef _WIN32
+    const auto process = static_cast<unsigned long long>(::GetCurrentProcessId());
+#else
+    const auto process = static_cast<unsigned long long>(::getpid());
+#endif
+    std::filesystem::path staged = destination;
+    staged += "." + std::to_string(process) + ".part";
+    bool written = write_whole(staged, text);
+    if (written && std::filesystem::exists(status)) {
+        std::filesystem::permissions(staged, status.permissions(), error);
+    }
+    if (written) {
+        std::filesystem::rename(staged, destination, error);
+        written = !error;
+    }
+    if (!written) {
+        std::filesystem::remove(staged, error);
+    }
+    return written;
 }
 
 void command_export(const Arguments& arguments) {
+    if (const auto path = arguments.option("out");
+        path.has_value() && lies_inside(path_from_text(*path), path_from_text(arguments.directory))) {
+        fail("--out must not name a file inside the store directory: " + *path);
+        return;
+    }
     RecoveryReport report;
     auto registry = open_read_only(arguments.directory, report);
     if (registry == nullptr) {
@@ -616,17 +999,8 @@ void command_export(const Arguments& arguments) {
         return;
     }
     if (const auto path = arguments.option("out"); path.has_value()) {
-        std::FILE* file = std::fopen(path->c_str(), "wb");
-        if (file == nullptr) {
-            fail("cannot open output file: " + *path);
-            (void)registry->close();
-            return;
-        }
-        const std::string& text = document.value();
-        const std::size_t written = std::fwrite(text.data(), 1, text.size(), file);
-        std::fclose(file);
-        if (written != text.size()) {
-            fail("short write to output file: " + *path);
+        if (!write_output_file(path_from_text(*path), document.value())) {
+            refuse("cannot write the output file: " + *path);
             (void)registry->close();
             return;
         }
@@ -634,9 +1008,35 @@ void command_export(const Arguments& arguments) {
                     static_cast<unsigned long long>(export_report.records_exported),
                     static_cast<unsigned long long>(export_report.bytes_written), path->c_str());
     } else {
+#ifdef _WIN32
+        // The document has one form, byte for byte; text mode would change its line ends.
+        (void)::_setmode(::_fileno(stdout), _O_BINARY);
+#endif
         std::fwrite(document.value().data(), 1, document.value().size(), stdout);
     }
     (void)registry->close();
+}
+
+/// Reads a record file. A file above the document bound is not read to its end: the first
+/// bytes past the bound are enough for the parser to refuse it.
+[[nodiscard]] std::optional<std::string> read_record_file(const std::string& name) {
+    std::ifstream stream(path_from_text(name), std::ios::binary);
+    if (!stream) {
+        return std::nullopt;
+    }
+    std::string text;
+    std::vector<char> buffer(65536);
+    while (text.size() <= default_limits().max_document_bytes) {
+        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        if (stream.gcount() <= 0) {
+            break;
+        }
+        text.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
+    }
+    if (stream.bad()) {
+        return std::nullopt;
+    }
+    return text;
 }
 
 void command_register(const Arguments& arguments) {
@@ -644,47 +1044,33 @@ void command_register(const Arguments& arguments) {
         fail("register requires a path to a canonical JSON asset record");
         return;
     }
-    const std::string document = [&arguments] {
-        std::FILE* file = std::fopen(arguments.positional.front().c_str(), "rb");
-        if (file == nullptr) {
-            return std::string();
-        }
-        std::string text;
-        char buffer[4096];
-        std::size_t read = 0;
-        while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
-            text.append(buffer, read);
-        }
-        std::fclose(file);
-        return text;
-    }();
-    if (document.empty()) {
-        fail("cannot read the asset record file: " + arguments.positional.front());
+    const auto writer_id = parse_writer(arguments);
+    if (!writer_id.has_value()) {
         return;
     }
-    const auto parsed = parse_import_asset_json(document, default_limits());
+    const auto document = read_record_file(arguments.positional.front());
+    if (!document.has_value()) {
+        refuse("cannot read the asset record file: " + arguments.positional.front());
+        return;
+    }
+    const auto parsed = parse_import_asset_json(*document, default_limits());
     if (!parsed) {
         print_error(parsed.error());
         return;
     }
-    const std::string writer_name = arguments.option_or("writer", "");
-    if (writer_name.empty()) {
-        fail("mutations require --writer <name> so the change is attributed and fenced");
-        return;
-    }
     RecoveryReport report;
-    auto registry = open_writer_store(arguments.directory, report);
+    auto registry = open_writer_store(arguments.directory, StoreOpenMode::CreateIfMissing, report);
     if (registry == nullptr) {
         return;
     }
-    auto session = registry->open_writer(WriterId::create(writer_name).value());
+    auto session = registry->open_writer(*writer_id);
     if (!session) {
         print_error(session.error());
         (void)registry->close();
         return;
     }
     WriterSession armed = session.value();
-    MutationEnvelope envelope = armed.advance(arguments.option("idempotency-key"), arguments.option_or("reason", ""));
+    const MutationEnvelope envelope = envelope_for(*registry, armed, arguments, 0);
 
     RegisterAssetRequest request;
     request.id_mode = AssetIdMode::CallerSupplied;
@@ -736,6 +1122,10 @@ void command_set_metadata(const Arguments& arguments) {
         patch.owner = *parsed;
     }
     if (arguments.flag("clear-owner")) {
+        if (patch.owner.has_value()) {
+            fail("--owner and --clear-owner contradict each other");
+            return;
+        }
         patch.clear_owner = true;
     }
     if (const auto value = arguments.option("site"); value.has_value()) {
@@ -804,41 +1194,65 @@ void command_set_state(const Arguments& arguments) {
     // Two transitions are two publications, not one: the CLI performs them in
     // order and reports the final revision, so the recorded history shows both
     // steps exactly as the API recorded them.
+    const auto writer_id = parse_writer(arguments);
+    if (!writer_id.has_value()) {
+        return;
+    }
     RecoveryReport report;
-    auto registry = open_writer_store(arguments.directory, report);
+    auto registry = open_writer_store(arguments.directory, StoreOpenMode::ReadWrite, report);
     if (registry == nullptr) {
         return;
     }
-    const std::string writer_name = arguments.option_or("writer", "");
-    if (writer_name.empty()) {
-        fail("mutations require --writer <name> so the change is attributed and fenced");
-        return;
-    }
-    auto session = registry->open_writer(WriterId::create(writer_name).value());
+    auto session = registry->open_writer(*writer_id);
     if (!session) {
         print_error(session.error());
         (void)registry->close();
         return;
     }
     WriterSession armed = session.value();
-    AssetRevision expected = expectation->has_value() ? **expectation : AssetRevision(0);
+    if (installation.has_value() && lifecycle.has_value()) {
+        // A command that is refused changes nothing: when the second transition cannot
+        // follow the first one, the first one is not made. A retry is left to its records.
+        const auto key = arguments.option("idempotency-key");
+        const bool retry = key.has_value() && !registry->recorded_sequences(*writer_id, *key).empty();
+        const Snapshot snapshot = registry->snapshot();
+        const auto view = snapshot.find(*identifier);
+        if (!retry && view.has_value() &&
+            is_legal_installation_transition(view->state.installation, *installation)) {
+            std::optional<Error> refusal;
+            if (!is_legal_lifecycle_transition(view->state.lifecycle, *lifecycle)) {
+                refusal = Error(ErrorCode::IllegalLifecycleTransition,
+                                explain_lifecycle_rejection(view->state.lifecycle, *lifecycle));
+            } else if (const auto problem =
+                           check_state_consistency(*lifecycle, *installation, registry->policy().consistency);
+                       problem.has_value()) {
+                refusal = Error(ErrorCode::LifecycleInvariantViolation,
+                                "the transition would leave the record in an inconsistent state: " + *problem);
+            }
+            if (refusal.has_value()) {
+                print_error(*refusal);
+                (void)registry->close();
+                return;
+            }
+        }
+    }
     bool applied = false;
+    bool replayed = true;
     AssetRevision last{};
     if (installation.has_value()) {
-        MutationEnvelope envelope = armed.advance(arguments.option("idempotency-key"), arguments.option_or("reason", ""));
-        auto result = registry->transition_installation(armed, envelope, *identifier,
-                                                       expectation->has_value() ? *expectation : RevisionExpectation{},
-                                                       *installation);
+        const MutationEnvelope envelope = envelope_for(*registry, armed, arguments, 0);
+        auto result = registry->transition_installation(armed, envelope, *identifier, *expectation, *installation);
         if (!result) {
             print_error(result.error());
             (void)registry->close();
             return;
         }
         last = result.value().revision;
+        replayed = replayed && result.value().idempotent_replay;
         applied = true;
     }
     if (lifecycle.has_value()) {
-        MutationEnvelope envelope = armed.advance(arguments.option("idempotency-key"), arguments.option_or("reason", ""));
+        const MutationEnvelope envelope = envelope_for(*registry, armed, arguments, applied ? 1U : 0U);
         const RevisionExpectation next_expectation = applied ? RevisionExpectation{last} : *expectation;
         auto result = registry->transition_lifecycle(armed, envelope, *identifier, next_expectation, *lifecycle);
         if (!result) {
@@ -847,10 +1261,10 @@ void command_set_state(const Arguments& arguments) {
             return;
         }
         last = result.value().revision;
-        applied = true;
+        replayed = replayed && result.value().idempotent_replay;
     }
-    (void)expected;
-    std::printf("applied revision=%s\n", last.to_string().c_str());
+    std::printf("applied revision=%s%s\n", last.to_string().c_str(),
+                replayed ? " (replayed from the recorded outcome)" : "");
     (void)registry->close();
 }
 
@@ -1010,14 +1424,30 @@ void command_link_replacement(const Arguments& arguments) {
     });
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    if (argc < 3) {
-        print_usage();
-        return argc < 2 ? 2 : 0;
+/// Output that did not arrive is no success, whatever the command did.
+[[nodiscard]] int finish(int code) {
+    if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+        std::fprintf(stderr, "error: the output could not be written\n");
+        return code == 0 ? 1 : code;
     }
-    const auto arguments = parse_arguments(argc, argv);
+    return code;
+}
+
+[[nodiscard]] int run(int argc, char** argv) {
+    const auto words = command_line(argc, argv);
+    if (!words.has_value()) {
+        fail("the command line is not valid text");
+        return 2;
+    }
+    if (words->size() < 2) {
+        print_usage();
+        return 2;
+    }
+    if ((*words)[1] == "--help" || (words->size() == 2 && ((*words)[1] == "-h" || (*words)[1] == "help"))) {
+        print_usage();
+        return 0;
+    }
+    const auto arguments = parse_arguments(*words);
     if (!arguments.has_value()) {
         return 2;
     }
@@ -1052,9 +1482,17 @@ int main(int argc, char** argv) {
         command_detach(*arguments);
     } else if (command == "link-replacement") {
         command_link_replacement(*arguments);
-    } else {
-        fail("unrecognised command: " + command + " (run with no arguments for usage)");
-        return 2;
     }
     return g_exit_code;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return finish(run(argc, argv));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return finish(1);
+    }
 }

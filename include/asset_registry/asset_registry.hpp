@@ -173,9 +173,9 @@ struct ASSET_REGISTRY_API PlacementChange {
 class ASSET_REGISTRY_API AssetRegistry {
 public:
     /// Creates a detached, in-memory registry with no durable store. Mutations
-    /// require no token because there is no durable authority to fence; the
-    /// registry reports AuthorityMode::LocalAuthority. Intended for building an
-    /// inventory programmatically and for tests.
+    /// require a session of open_writer as they do for a store, whose token this
+    /// registry mints itself; the registry reports AuthorityMode::LocalAuthority.
+    /// Intended for building an inventory programmatically and for tests.
     [[nodiscard]] static Outcome<std::shared_ptr<AssetRegistry>> create_detached(
         const RegistryPolicy& policy = default_policy(), const RegistryLimits& bounds = default_limits());
 
@@ -218,13 +218,19 @@ public:
 
     // --- Sessions -----------------------------------------------------------
 
-    /// Mints authority for a writer against this registry's store. Fails with
-    /// InvalidConfiguration on a detached registry, where no token is needed.
+    /// Mints authority for a writer against this registry, detached or not. The
+    /// session continues after the last sequence recorded for the writer.
     [[nodiscard]] Outcome<WriterSession> open_writer(const WriterId& writer,
                                                      const AuthorityOptions& options = {});
 
     /// Revokes a session's authority. A revoked session can never publish.
     Outcome<void> close_writer(WriterSession& session);
+
+    /// The sequences of a writer's retained attempts that were made under an idempotency key,
+    /// ascending; empty when there are none. A caller that lost its session presents such a
+    /// sequence again with the key to receive the recorded outcome.
+    [[nodiscard]] std::vector<MutationSequence> recorded_sequences(const WriterId& writer,
+                                                                   std::string_view idempotency_key) const;
 
     // --- Mutation commands --------------------------------------------------
 

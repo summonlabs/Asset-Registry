@@ -92,8 +92,9 @@ enum class RecoveryAction : std::uint8_t {
     /// CURRENT named a generation that passed every check and matched the stored
     /// metadata. Nothing was repaired.
     None = 0,
-    /// CURRENT was missing, unreadable, or named a damaged generation. The store
-    /// was republished at the highest-numbered fully valid generation.
+    /// CURRENT was missing, unreadable, or named a damaged generation, or the
+    /// metadata record could not be used. The store was republished at the
+    /// highest-numbered fully valid generation.
     RolledBackToLastValid = 1,
     /// A damaged generation file was quarantined and left in place so the fault
     /// can be investigated; the store switched to a valid generation.

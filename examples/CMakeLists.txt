@@ -25,10 +25,12 @@ add_test(NAME ar_example_lifecycle COMMAND ar_example_lifecycle
 set_tests_properties(ar_example_lifecycle PROPERTIES
     FIXTURES_REQUIRED ar_example_lifecycle_store LABELS "asset-registry")
 
-add_test(NAME ar_example_export_round_trip
-    COMMAND ${CMAKE_COMMAND}
-        -DCLI=$<TARGET_FILE:asset_registry_cli>
-        -DCONSUMER=$<TARGET_FILE:ar_example_export_consumer>
-        -DWORK=${CMAKE_CURRENT_BINARY_DIR}/example-round-trip
-        -P ${CMAKE_CURRENT_SOURCE_DIR}/export_round_trip.cmake)
-set_tests_properties(ar_example_export_round_trip PROPERTIES LABELS "asset-registry")
+if(TARGET asset_registry_cli)
+    add_test(NAME ar_example_export_round_trip
+        COMMAND ${CMAKE_COMMAND}
+            -DCLI=$<TARGET_FILE:asset_registry_cli>
+            -DCONSUMER=$<TARGET_FILE:ar_example_export_consumer>
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/example-round-trip
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/export_round_trip.cmake)
+    set_tests_properties(ar_example_export_round_trip PROPERTIES LABELS "asset-registry")
+endif()

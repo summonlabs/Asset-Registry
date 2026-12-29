@@ -11,7 +11,7 @@
 //
 // Usage:
 //   ar_multiprocess_helper register <directory> <writer> <prefix> <count> [retry]
-//   ar_multiprocess_helper hold     <directory> <writer> <milliseconds>
+//   ar_multiprocess_helper hold     <directory> <writer> <milliseconds> [<held-file> <release-file>]
 //   ar_multiprocess_helper verify   <directory> <prefix> <count>
 //
 // Exit codes:
@@ -28,7 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include "asset_registry/asset_registry.hpp"
@@ -137,7 +139,8 @@ int do_register(const std::filesystem::path& directory, const std::string& write
     return 0;
 }
 
-int do_hold(const std::filesystem::path& directory, const std::string& writer_name, int milliseconds) {
+int do_hold(const std::filesystem::path& directory, const std::string& writer_name, int milliseconds,
+            const std::filesystem::path& held_file, const std::filesystem::path& release_file) {
     RecoveryReport report;
     // A test that probes for the hold with short-lived writers may hold the store
     // itself at the instant this process opens it. The hold waits for such a
@@ -169,6 +172,15 @@ int do_hold(const std::filesystem::path& directory, const std::string& writer_na
     WriterSession writer = session.value();
     std::printf("holding\n");
     std::fflush(stdout);
+    if (!held_file.empty()) {
+        // The caller waits for the file and lets go by another one, so neither depends on
+        // how fast the other runs.
+        std::ofstream(held_file) << "held\n";
+        std::error_code error;
+        while (!std::filesystem::exists(release_file, error)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
     // The token is deliberately not returned: it is used after another process has
     // reopened the store, which must be fenced out.
@@ -276,8 +288,11 @@ int main(int argc, char** argv) {
     if (command == "register" && argc >= 6) {
         return do_register(argv[2], argv[3], argv[4], std::atoi(argv[5]), 0);
     }
+    if (command == "hold" && argc >= 7) {
+        return do_hold(argv[2], argv[3], std::atoi(argv[4]), argv[5], argv[6]);
+    }
     if (command == "hold" && argc >= 5) {
-        return do_hold(argv[2], argv[3], std::atoi(argv[4]));
+        return do_hold(argv[2], argv[3], std::atoi(argv[4]), {}, {});
     }
     if (command == "fenced" && argc >= 5) {
         return do_fenced_attempt(argv[2], argv[3], std::atoi(argv[4]));

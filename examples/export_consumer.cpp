@@ -7,6 +7,7 @@
 // This is the shape a later DCCP repository uses: it receives an immutable
 // snapshot and never touches persistence, authority, or mutation.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -19,12 +20,11 @@ namespace {
 using namespace asset_registry;
 
 /// Looks for assets that are candidates for a physical audit: they claim to be
-/// active but their recorded installation evidence is not verified.
+/// active, and the evidence recorded for the rack they stand in is not verified.
 [[nodiscard]] std::vector<AssetId> unverified_active_assets(const Snapshot& snapshot) {
     std::vector<AssetId> result;
     snapshot.for_each([&result](const AssetRecord& record) -> bool {
-        if (record.state.lifecycle == LifecycleState::Active &&
-            record.state.installation == InstallationState::Installed) {
+        if (record.state.lifecycle != LifecycleState::Active) {
             return true;
         }
         const bool has_placement = std::any_of(record.references.begin(), record.references.end(),
@@ -67,7 +67,12 @@ int main(int argc, char** argv) {
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
         document.append(buffer, read);
     }
+    const bool complete = std::ferror(file) == 0;
     std::fclose(file);
+    if (!complete) {
+        std::fprintf(stderr, "cannot read %s\n", path.c_str());
+        return 2;
+    }
 
     // Compose a read-only registry from the document. The consumer holds a real
     // registry, so every query, lineage walk, and aggregate the library offers is
@@ -145,7 +150,8 @@ int main(int argc, char** argv) {
 
     const ConflictReport conflicts = snapshot.audit_conflicts();
     std::printf("conflict audit: %s\n", conflicts.clean() ? "clean" : "NOT CLEAN");
-    if (!conflicts.clean()) {
+    // Answers over a part of the document only are no success.
+    if (!conflicts.clean() || imported.value().records_rejected() != 0) {
         return 1;
     }
     (void)registry->close();

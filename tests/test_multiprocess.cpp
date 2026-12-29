@@ -14,10 +14,14 @@
 // which is the intended behaviour: a hang is a defect to be diagnosed, not a case
 // to be killed.
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "test_harness.hpp"
@@ -129,13 +133,14 @@ struct SpawnResult {
 #else
     const pid_t child = ::fork();
     if (child == 0) {
+        const std::string program = helper.string();
         std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(helper.string().c_str()));
+        argv.push_back(const_cast<char*>(program.c_str()));
         for (const std::string& argument : arguments) {
             argv.push_back(const_cast<char*>(argument.c_str()));
         }
         argv.push_back(nullptr);
-        ::execv(helper.string().c_str(), argv.data());
+        ::execv(program.c_str(), argv.data());
         ::_exit(127);
     }
     if (child < 0) {
@@ -177,13 +182,14 @@ public:
 #else
         child_ = ::fork();
         if (child_ == 0) {
+            const std::string program = helper.string();
             std::vector<char*> argv;
-            argv.push_back(const_cast<char*>(helper.string().c_str()));
+            argv.push_back(const_cast<char*>(program.c_str()));
             for (const std::string& argument : arguments) {
                 argv.push_back(const_cast<char*>(argument.c_str()));
             }
             argv.push_back(nullptr);
-            ::execv(helper.string().c_str(), argv.data());
+            ::execv(program.c_str(), argv.data());
             ::_exit(127);
         }
         started_ = child_ >= 0;
@@ -200,6 +206,20 @@ public:
     }
 
     [[nodiscard]] bool started() const noexcept { return started_; }
+
+    /// True while the process has not ended. It is still reaped by wait().
+    [[nodiscard]] bool running() const {
+        if (!started_) {
+            return false;
+        }
+#ifdef _WIN32
+        return ::WaitForSingleObject(process_.hProcess, 0) == WAIT_TIMEOUT;
+#else
+        siginfo_t info{};
+        return ::waitid(P_PID, static_cast<id_t>(child_), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+               info.si_pid == 0;
+#endif
+    }
 
     /// Waits for completion. Called at most once per helper.
     [[nodiscard]] int wait() {
@@ -241,7 +261,7 @@ public:
 private:
     /// Exit code a killed helper settles at. Never used by the helper itself, so a case
     /// can tell "killed" from "returned".
-    static constexpr int kKilledExitCode = 137;
+    [[maybe_unused]] static constexpr int kKilledExitCode = 137;
     bool started_ = false;
 #ifdef _WIN32
     PROCESS_INFORMATION process_{};
@@ -315,17 +335,24 @@ AR_TEST(multiprocess, a_second_process_cannot_open_a_store_another_process_holds
     AR_CHECK(seed.started);
     AR_CHECK(seed.exit_code == 0);
 
-    // Hold the store for long enough that the competing process runs while it is
-    // held.
-    BackgroundHelper holder({"hold", directory.path().string(), "holder-writer", "1500"});
+    // The holder says by a file that it has the store, and keeps it until the other file
+    // is there, so the competing process runs while it is held however slow either is.
+    const std::filesystem::path held = directory.path().parent_path() / (directory.path().filename().string() + ".held");
+    const std::filesystem::path release =
+        directory.path().parent_path() / (directory.path().filename().string() + ".release");
+    std::error_code ignored;
+    std::filesystem::remove(held, ignored);
+    std::filesystem::remove(release, ignored);
+    BackgroundHelper holder(
+        {"hold", directory.path().string(), "holder-writer", "0", held.string(), release.string()});
     AR_CHECK(holder.started());
     if (!holder.started()) {
         return;
     }
-    // Give the holder time to acquire the lock. This is a scheduling delay, not a
-    // test timeout: the assertions below do not depend on it for correctness, only
-    // for exercising the contended path.
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    while (!path_exists(held) && holder.running()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    AR_CHECK_MSG(path_exists(held), "the holder ended before it had the store");
 
     const SpawnResult contender =
         run_helper({"register", directory.path().string(), "contender-writer", "contender", "1"});
@@ -337,11 +364,14 @@ AR_TEST(multiprocess, a_second_process_cannot_open_a_store_another_process_holds
     // observes only committed state.
     RecoveryReport read_report;
     auto reader = AssetRegistry::open(directory.path(), StoreOpenMode::ReadOnly, StoreOpenOptions{}, read_report);
+    write_text_file(release, "release");
+    AR_CHECK(holder.wait() == 0);
+    std::filesystem::remove(held, ignored);
+    std::filesystem::remove(release, ignored);
+
     AR_REQUIRE_OK(read_only, reader);
     AR_CHECK(read_only->snapshot().size() == 1);
     AR_CHECK(read_only->close().has_value());
-
-    AR_CHECK(holder.wait() == 0);
 }
 
 AR_TEST(multiprocess, a_writer_from_a_previous_incarnation_is_fenced_after_another_process_reopens) {

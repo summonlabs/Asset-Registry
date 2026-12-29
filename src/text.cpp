@@ -145,7 +145,18 @@ constexpr std::array<Sequence, 4> kSequences = {{
     return code_point == 0xFEFFU;  // byte order mark
 }
 
-[[nodiscard]] Utf8Status validate(std::string_view text, bool allow_empty, bool allow_newlines) noexcept {
+/// Code points that free text may carry but a name or an identifier may not: tabs and line
+/// breaks, which split a line-oriented record, and the remaining zero-width and bidirectional
+/// formatting characters, which render as nothing and so give one visible name two spellings.
+[[nodiscard]] bool is_disallowed_in_single_line(std::uint32_t code_point) noexcept {
+    return code_point == 0x09U || code_point == 0x0AU || code_point == 0x0DU || code_point == 0x061CU ||
+           code_point == 0x180EU || code_point == 0x200CU || code_point == 0x200DU || code_point == 0x2028U ||
+           code_point == 0x2029U || (code_point >= 0x2061U && code_point <= 0x2064U) ||
+           (code_point >= 0x206AU && code_point <= 0x206FU) || (code_point >= 0xFFF9U && code_point <= 0xFFFBU) ||
+           (code_point >= 0xE0000U && code_point <= 0xE007FU);
+}
+
+[[nodiscard]] Utf8Status validate(std::string_view text, bool allow_empty, bool single_line) noexcept {
     if (text.empty()) {
         return allow_empty ? Utf8Status::Valid : Utf8Status::Empty;
     }
@@ -155,11 +166,9 @@ constexpr std::array<Sequence, 4> kSequences = {{
         if (decoded.status != Utf8Status::Valid) {
             return decoded.status;
         }
-        if (is_disallowed_code_point(decoded.code_point)) {
-            const bool newline = decoded.code_point == 0x0AU || decoded.code_point == 0x0DU;
-            if (!(newline && allow_newlines)) {
-                return Utf8Status::DisallowedCodePoint;
-            }
+        if (is_disallowed_code_point(decoded.code_point) ||
+            (single_line && is_disallowed_in_single_line(decoded.code_point))) {
+            return Utf8Status::DisallowedCodePoint;
         }
         offset += decoded.length;
     }
@@ -189,11 +198,11 @@ std::string_view to_string(Utf8Status status) noexcept {
 }
 
 Utf8Status validate_utf8(std::string_view text) noexcept {
-    return validate(text, true, true);
+    return validate(text, true, false);
 }
 
 Utf8Status validate_utf8(std::string_view text, bool allow_empty) noexcept {
-    return validate(text, allow_empty, true);
+    return validate(text, allow_empty, false);
 }
 
 std::size_t utf8_code_point_count(std::string_view text) noexcept {
@@ -220,8 +229,13 @@ std::string make_comparison_key(std::string_view text) {
             // Structurally invalid input never reaches this function through a
             // validated constructor; if it does, the bytes are copied verbatim so
             // the key stays deterministic and still distinguishes inputs.
-            result.push_back(text[offset]);
-            offset += decoded.length == 0 ? 1 : decoded.length;
+            if (pending_space) {
+                result.push_back(' ');
+                pending_space = false;
+            }
+            result.append(text.substr(offset, decoded.length));
+            offset += decoded.length;
+            produced_any = true;
             continue;
         }
         offset += decoded.length;
@@ -274,10 +288,22 @@ std::string make_comparison_key(std::string_view text) {
 }
 
 bool is_ascii_foldable(std::string_view text) noexcept {
-    for (const char character : text) {
-        if (static_cast<unsigned char>(character) >= 0x80U) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const Decoded decoded = decode_one(text, offset);
+        if (decoded.status != Utf8Status::Valid) {
             return false;
         }
+        // The forms make_comparison_key turns into ASCII or drops.
+        const std::uint32_t code_point = decoded.code_point;
+        const bool folds = code_point < 0x80U || (code_point >= 0xFF01U && code_point <= 0xFF5EU) ||
+                           code_point == 0x3000U || code_point == 0x00A0U || code_point == 0x2007U ||
+                           code_point == 0x202FU || code_point == 0xFEFFU || code_point == 0x200BU ||
+                           code_point == 0x00ADU;
+        if (!folds) {
+            return false;
+        }
+        offset += decoded.length;
     }
     return true;
 }
@@ -351,7 +377,7 @@ bool is_serial_number_text(std::string_view text) noexcept {
     if (text.find('\n') != std::string_view::npos || text.find('\r') != std::string_view::npos) {
         return false;
     }
-    if (validate(text, false, false) != Utf8Status::Valid) {
+    if (validate(text, false, true) != Utf8Status::Valid) {
         return false;
     }
     // Framing separators are excluded so a serial cannot forge the component
@@ -363,7 +389,7 @@ bool is_display_text(std::string_view text, std::size_t max_bytes) noexcept {
     if (text.empty() || text.size() > max_bytes) {
         return false;
     }
-    return validate(text, false, false) == Utf8Status::Valid;
+    return validate(text, false, true) == Utf8Status::Valid;
 }
 
 bool is_label_key(std::string_view text) noexcept {

@@ -34,9 +34,10 @@ namespace {
 [[nodiscard]] std::uint32_t gf2_multiply(std::uint32_t lhs, std::uint32_t rhs) noexcept {
     std::uint32_t result = 0;
     std::uint32_t a = lhs;
-    std::uint32_t b = rhs;
-    for (int bit = 0; bit < 32; ++bit) {
-        if ((b & 1U) != 0U) {
+    // Bit 31 holds the coefficient of x^0, so the coefficients of rhs are taken from the
+    // top while lhs is multiplied by x once per step.
+    for (std::uint32_t bit = 0x80000000U; bit != 0U; bit >>= 1U) {
+        if ((rhs & bit) != 0U) {
             result ^= a;
         }
         const bool low_bit = (a & 1U) != 0U;
@@ -44,7 +45,6 @@ namespace {
         if (low_bit) {
             a ^= 0xEDB88320U;
         }
-        b >>= 1U;
     }
     return result;
 }
@@ -64,6 +64,12 @@ namespace {
         remaining >>= 1U;
     }
     return result;
+}
+
+/// x^(8 * bytes). The powers of x repeat after 2^32 - 1, so the byte count is reduced first
+/// and the number of bits cannot wrap.
+[[nodiscard]] std::uint32_t gf2_x_pow_bytes(std::uint64_t bytes) noexcept {
+    return gf2_x_pow((bytes % 0xFFFFFFFFULL) * 8U);
 }
 
 [[nodiscard]] std::uint32_t update(std::uint32_t state, const std::uint8_t* data, std::size_t size) noexcept {
@@ -95,12 +101,13 @@ std::uint32_t crc32_combine(std::uint32_t first, std::uint32_t second, std::uint
     if (second_length == 0) {
         return first;
     }
-    const std::uint32_t shifted = gf2_multiply(first ^ 0xFFFFFFFFU, gf2_x_pow(second_length * 8U));
-    return (shifted ^ (second ^ 0xFFFFFFFFU)) ^ 0xFFFFFFFFU;
+    // The initial and the final inversion cancel out between the two values, so the first
+    // one is moved past the second buffer as it is.
+    return gf2_multiply(first, gf2_x_pow_bytes(second_length)) ^ second;
 }
 
 std::uint32_t crc32_shift_zeros(std::uint32_t seed, std::uint64_t length) noexcept {
-    return crc32_combine(seed, 0, length);
+    return gf2_multiply(seed ^ 0xFFFFFFFFU, gf2_x_pow_bytes(length)) ^ 0xFFFFFFFFU;
 }
 
 std::uint32_t crc32_u64_be(std::uint32_t seed, std::uint64_t value) noexcept {

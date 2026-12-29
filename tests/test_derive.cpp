@@ -322,7 +322,7 @@ AR_TEST(derive, summary_counts_match_a_manual_walk) {
     }
     // Retire two, activate none.
     const std::vector<AssetId> identifiers = registry.snapshot().ids();
-    for (int index = 0; index < 2; ++index) {
+    for (std::size_t index = 0; index < 2; ++index) {
         AR_CHECK(registry.transition_lifecycle(context.session, context.session.advance(), identifiers[index],
                                                std::nullopt, LifecycleState::Decommissioned)
                      .has_value());

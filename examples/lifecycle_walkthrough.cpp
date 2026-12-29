@@ -8,10 +8,12 @@
 // This example uses only the stable public API: no persistence structure, no
 // internal type, and no authority shortcut.
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "asset_registry/asset_registry.hpp"
@@ -53,8 +55,12 @@ void report(const Error& error) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::filesystem::path directory =
-        argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::temp_directory_path() / "asset-registry-example";
+    // The walkthrough registers fixed identities, so it needs an empty store. Without a
+    // directory of the caller it takes a new one for every run and removes it at the end.
+    const std::filesystem::path scratch =
+        std::filesystem::temp_directory_path() /
+        ("asset-registry-example-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+    const std::filesystem::path directory = argc > 1 ? std::filesystem::path(argv[1]) : scratch;
     std::printf("store directory: %s\n", directory.string().c_str());
 
     RegistryPolicy policy;
@@ -125,10 +131,11 @@ int main(int argc, char** argv) {
         }
     }
     // 4. Attach the rack the server physically occupies.
-    auto placed = registry->set_placement(session, session.advance(), server, std::nullopt,
-                                          PlacementChange{.rack = RackId::create("site-alpha.hall-1.rack-4").value(),
-                                                          .units = UnitSpan::create(10, 12).value(),
-                                                          .evidence = ReferenceEvidence::Verified});
+    PlacementChange placement;
+    placement.rack = RackId::create("site-alpha.hall-1.rack-4").value();
+    placement.units = UnitSpan::create(10, 12).value();
+    placement.evidence = ReferenceEvidence::Verified;
+    auto placed = registry->set_placement(session, session.advance(), server, std::nullopt, placement);
     if (!placed) {
         report(placed.error());
         return 1;
@@ -140,6 +147,10 @@ int main(int argc, char** argv) {
     auto stale = registry->update_metadata(session, session.advance(), server, AssetRevision(1), stale_patch);
     if (stale) {
         std::fprintf(stderr, "unexpected: a stale revision was accepted\n");
+        return 1;
+    }
+    if (stale.error().code() != ErrorCode::StaleRevision) {
+        report(stale.error());
         return 1;
     }
     std::printf("stale update refused as expected: %s\n", error_code_name(stale.error().code()).data());
@@ -182,23 +193,27 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(summary.total_provenance_steps));
 
     auto chain = snapshot.lineage(replacement);
-    if (chain) {
-        std::printf("lineage of %s: termination=%.*s\n", replacement.to_string().c_str(),
-                    static_cast<int>(to_string(chain.value().termination).size()),
-                    to_string(chain.value().termination).data());
-        for (const AssetId& ancestor : chain.value().predecessors) {
-            std::printf("  supersedes %s\n", ancestor.to_string().c_str());
-        }
+    if (!chain) {
+        report(chain.error());
+        return 1;
+    }
+    std::printf("lineage of %s: termination=%.*s\n", replacement.to_string().c_str(),
+                static_cast<int>(to_string(chain.value().termination).size()),
+                to_string(chain.value().termination).data());
+    for (const AssetId& ancestor : chain.value().predecessors) {
+        std::printf("  supersedes %s\n", ancestor.to_string().c_str());
     }
 
     auto provenance = snapshot.full_provenance(server);
-    if (provenance) {
-        std::printf("provenance of %s (%zu step(s)):\n", server.to_string().c_str(), provenance.value().size());
-        for (const ProvenanceStep& step : provenance.value()) {
-            std::printf("  %s rev=%-3s %-24.*s %s\n", step.sequence.to_string().c_str(),
-                        step.revision.to_string().c_str(), static_cast<int>(to_string(step.action).size()),
-                        to_string(step.action).data(), step.change.c_str());
-        }
+    if (!provenance) {
+        report(provenance.error());
+        return 1;
+    }
+    std::printf("provenance of %s (%zu step(s)):\n", server.to_string().c_str(), provenance.value().size());
+    for (const ProvenanceStep& step : provenance.value()) {
+        std::printf("  %s rev=%-3s %-24.*s %s\n", step.sequence.to_string().c_str(),
+                    step.revision.to_string().c_str(), static_cast<int>(to_string(step.action).size()),
+                    to_string(step.action).data(), step.change.c_str());
     }
 
     // 8. Canonical export.
@@ -219,5 +234,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("store closed cleanly\n");
+    if (argc <= 1) {
+        std::error_code error;
+        std::filesystem::remove_all(scratch, error);
+        if (error) {
+            std::fprintf(stderr, "cannot remove %s: %s\n", scratch.string().c_str(), error.message().c_str());
+            return 1;
+        }
+    }
     return 0;
 }

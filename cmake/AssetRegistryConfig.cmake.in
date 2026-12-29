@@ -1,6 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 if(NOT TARGET AssetRegistry::AssetRegistry)
     include("${CMAKE_CURRENT_LIST_DIR}/AssetRegistryTargets.cmake")

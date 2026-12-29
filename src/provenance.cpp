@@ -159,6 +159,10 @@ std::optional<Timestamp> Timestamp::parse_rfc3339(std::string_view text) noexcep
         if (!fraction.has_value()) {
             return std::nullopt;
         }
+        if (*fraction == 0) {
+            // A whole second is written without a fraction; this would be its second spelling.
+            return std::nullopt;
+        }
         nanos = static_cast<std::int64_t>(*fraction);
     }
 
@@ -166,7 +170,27 @@ std::optional<Timestamp> Timestamp::parse_rfc3339(std::string_view text) noexcep
         days_from_civil(static_cast<std::int64_t>(*year), static_cast<unsigned>(*month), static_cast<unsigned>(*day));
     const std::int64_t seconds = days * 86400 + static_cast<std::int64_t>(*hour) * 3600 +
                                  static_cast<std::int64_t>(*minute) * 60 + static_cast<std::int64_t>(*second);
-    return create(seconds * 1000000000 + nanos);
+    // The calendar form reaches from year 0 to year 9999, the representation only from 1677 to 2262,
+    // so the bounds are compared before the product is formed.
+    constexpr std::int64_t kNanosPerSecond = 1000000000;
+    if (seconds > kMaxUnixNanos / kNanosPerSecond || seconds < kMinUnixNanos / kNanosPerSecond - 1) {
+        return std::nullopt;
+    }
+    if (seconds < 0) {
+        // Counted back from the following second, because the start of the earliest second lies
+        // below the representable range.
+        const std::int64_t following = (seconds + 1) * kNanosPerSecond;
+        const std::int64_t back = kNanosPerSecond - nanos;
+        if (following < kMinUnixNanos + back) {
+            return std::nullopt;
+        }
+        return create(following - back);
+    }
+    const std::int64_t whole = seconds * kNanosPerSecond;
+    if (nanos > kMaxUnixNanos - whole) {
+        return std::nullopt;
+    }
+    return create(whole + nanos);
 }
 
 std::string Timestamp::to_rfc3339() const {
@@ -210,6 +234,15 @@ Clock::~Clock() = default;
 
 Timestamp SystemClock::now() const {
     const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
+    // Compared in the clock's own unit first: where that unit is coarser than a nanosecond, the
+    // conversion below would overflow for a clock set beyond the representable range.
+    using ClockUnit = std::chrono::system_clock::duration;
+    if (since_epoch >= std::chrono::duration_cast<ClockUnit>(std::chrono::nanoseconds(Timestamp::kMaxUnixNanos))) {
+        return Timestamp(Timestamp::kMaxUnixNanos);
+    }
+    if (since_epoch <= std::chrono::duration_cast<ClockUnit>(std::chrono::nanoseconds(Timestamp::kMinUnixNanos))) {
+        return Timestamp(Timestamp::kMinUnixNanos);
+    }
     const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch).count();
     if (nanos < Timestamp::kMinUnixNanos) {
         return Timestamp(Timestamp::kMinUnixNanos);

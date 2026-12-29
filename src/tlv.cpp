@@ -128,6 +128,12 @@ bool TlvReader::next() noexcept {
     // Leave every list whose children have all been read. Popping a level carries the traversal
     // to the end of the list element's frame, which is where that element's next sibling begins.
     while (!levels_.empty() && levels_.back().remaining == 0) {
+        // The declared children fill the payload that declares them. Bytes behind the last one
+        // belong to no element, so a list that carries some is a second spelling of the list.
+        if (levels_.back().next_child != levels_.back().children_end) {
+            fail(TlvStatus::ElementCountMismatch);
+            return false;
+        }
         const std::size_t after = levels_.back().frame_end;
         levels_.pop_back();
         if (!levels_.empty()) {
@@ -402,14 +408,16 @@ void TlvReader::leave_list() noexcept {
     if (levels_.empty()) {
         return;
     }
-    // Abandon the innermost list, and with it every list nested inside it: the traversal resumes
-    // at the end of that list element's frame, which is where its next sibling begins. The
-    // enclosing levels are dropped rather than resumed, because the caller has stated that the
-    // list is finished and the enclosing levels would otherwise continue inside it. The current
-    // element goes too, so the next step reads from the cursor rather than finishing an element
-    // that has already been left behind.
+    // Abandon the innermost list: the traversal resumes at the end of that list element's frame,
+    // which is where its next sibling begins. The enclosing lists go on from there, so what they
+    // declare still bounds the elements that follow. The current element goes too, so the next
+    // step reads from the cursor rather than finishing an element that has already been left
+    // behind.
     const std::size_t after = levels_.back().frame_end;
-    levels_.clear();
+    levels_.pop_back();
+    if (!levels_.empty()) {
+        levels_.back().next_child = after;
+    }
     current_ = std::nullopt;
     pos_ = after;
 }
@@ -419,12 +427,18 @@ void TlvReader::skip() noexcept {
         return;
     }
     // Nothing inside the element is read, so the traversal resumes at the end of the element,
-    // whatever it contained. Any level the element opened is abandoned with it.
+    // whatever it contained. The level the element opened is abandoned with it, and the lists
+    // around the element go on behind it.
     const std::size_t after = current_->frame_end;
-    levels_.clear();
+    if (current_->is_list && !levels_.empty()) {
+        levels_.pop_back();
+    }
+    if (!levels_.empty()) {
+        levels_.back().next_child = after;
+    }
     current_ = std::nullopt;
     pos_ = after;
-    if (after >= buffer_.size()) {
+    if (levels_.empty() && after >= buffer_.size()) {
         finished_ = true;
     }
 }

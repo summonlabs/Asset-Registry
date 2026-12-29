@@ -32,9 +32,12 @@ enum class Utf8Status {
 [[nodiscard]] ASSET_REGISTRY_API std::string_view to_string(Utf8Status status) noexcept;
 
 /// Structural UTF-8 validation. Rejects invalid sequences, overlong encodings,
-/// UTF-16 surrogates, code points above U+10FFFF, C0/C1 control characters, and
-/// bidirectional-override/zero-width formatting characters that would allow an
-/// identifier to render identically to a different identifier.
+/// UTF-16 surrogates, code points above U+10FFFF, C0/C1 control characters other
+/// than tab, line feed, and carriage return, and bidirectional-override/zero-width
+/// formatting characters that would allow an identifier to render identically to a
+/// different identifier. Free text such as notes may span lines and may carry the
+/// zero-width joiners some scripts need; the predicates for serial numbers and
+/// display text below refuse those as well.
 [[nodiscard]] ASSET_REGISTRY_API Utf8Status validate_utf8(std::string_view text) noexcept;
 [[nodiscard]] ASSET_REGISTRY_API Utf8Status validate_utf8(std::string_view text, bool allow_empty) noexcept;
 
@@ -53,7 +56,8 @@ enum class Utf8Status {
 /// exact spelling comparison.
 [[nodiscard]] ASSET_REGISTRY_API bool is_ascii_foldable(std::string_view text) noexcept;
 
-/// Lowercase-hyphen namespace syntax: [a-z][a-z0-9-]{0,30}[a-z0-9].
+/// Lowercase-hyphen namespace syntax: [a-z][a-z0-9-]{0,30}[a-z0-9] (single letter
+/// allowed).
 [[nodiscard]] ASSET_REGISTRY_API bool is_identity_namespace(std::string_view text) noexcept;
 
 /// Dotted identity path syntax: one or more dot-separated segments, each
@@ -61,12 +65,14 @@ enum class Utf8Status {
 [[nodiscard]] ASSET_REGISTRY_API bool is_dotted_identity_path(std::string_view text) noexcept;
 
 /// Serial-number syntax: 1..128 bytes of unrestricted (but structurally valid)
-/// UTF-8 excluding control characters and separators that would break framed
-/// encodings. Vendor serials legitimately contain '/', '#', '.', ' ', '-'.
+/// UTF-8 excluding control characters, line breaks, zero-width characters, and
+/// separators that would break framed encodings. Vendor serials legitimately
+/// contain '/', '#', '.', ' ', '-'.
 [[nodiscard]] ASSET_REGISTRY_API bool is_serial_number_text(std::string_view text) noexcept;
 
 /// Bounded, validated display text: non-empty, structurally valid UTF-8, no
-/// control characters, at most `max_bytes` bytes.
+/// control characters, line breaks, or zero-width characters, at most `max_bytes`
+/// bytes.
 [[nodiscard]] ASSET_REGISTRY_API bool is_display_text(std::string_view text, std::size_t max_bytes) noexcept;
 
 /// Label key syntax: [a-z][a-z0-9_.-]{0,62}, lowercase only, so that label

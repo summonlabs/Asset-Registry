@@ -7,12 +7,27 @@
 #include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <system_error>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace asset_test {
 namespace {
 
 std::atomic<std::uint64_t> g_directory_counter{0};
+
+[[nodiscard]] std::string process_number() {
+#ifdef _WIN32
+    return std::to_string(::_getpid());
+#else
+    return std::to_string(::getpid());
+#endif
+}
 
 [[nodiscard]] std::filesystem::path temp_root() {
     std::error_code error;
@@ -50,7 +65,7 @@ std::atomic<std::uint64_t> g_directory_counter{0};
 
 TempDirectory::TempDirectory(std::string_view label) {
     const std::uint64_t serial = g_directory_counter.fetch_add(1, std::memory_order_relaxed);
-    path_ = temp_root() / (std::string(label) + "-" + std::to_string(serial));
+    path_ = temp_root() / (std::string(label) + "-" + process_number() + "-" + std::to_string(serial));
     reset();
 }
 
@@ -181,7 +196,9 @@ std::string read_text_file(const std::filesystem::path& path) {
     if (!stream) {
         return {};
     }
-    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    std::ostringstream contents;
+    contents << stream.rdbuf();
+    return contents.str();
 }
 
 void write_text_file(const std::filesystem::path& path, std::string_view text) {

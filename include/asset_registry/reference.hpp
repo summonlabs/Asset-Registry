@@ -58,7 +58,10 @@ public:
 
     [[nodiscard]] static std::optional<WriterId> create(std::string_view text);
 
-    /// Convenience constructor for a locally generated writer identity.
+    /// Convenience constructor for a locally generated writer identity:
+    /// "<prefix>-<32 random hexadecimal digits>", with the prefix "writer" when none is
+    /// given. Returns an empty identity, which no registry accepts, when the prefix is
+    /// not writer text, leaves no room for the digits, or no entropy is available.
     [[nodiscard]] static WriterId generate(std::string_view prefix);
 
     [[nodiscard]] const std::string& text() const noexcept { return text_; }

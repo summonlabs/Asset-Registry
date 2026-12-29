@@ -31,10 +31,21 @@ std::shared_ptr<const RegistryBody> make_body(const RegistryPolicy& policy, cons
     body->epoch = epoch;
     body->sequence = sequence;
     body->state = std::move(state);
+    // A replacement may carry the serial of the retired asset it supersedes. The current claim
+    // is that of the asset still in service, or else of the last replacement, whichever of
+    // them has the lower identity.
+    const SerialSuccession succession = serial_succession(body->state);
+    const auto rank = [&body, &succession](std::size_t index) {
+        const bool in_service = !is_terminal_lifecycle(body->state.records[index]->state.lifecycle);
+        return (in_service ? 2 : 0) + (succession.replaced[index] ? 0 : 1);
+    };
     body->serial_index.reserve(body->state.records.size());
     for (std::size_t index = 0; index < body->state.records.size(); ++index) {
         const AssetRecord& record = *body->state.records[index];
-        body->serial_index.emplace(record.serial_identity.canonical_key(), index);
+        const auto claim = body->serial_index.emplace(record.serial_identity.canonical_key(), index);
+        if (!claim.second && rank(claim.first->second) < rank(index)) {
+            claim.first->second = index;
+        }
     }
     for (const RecordPtr& record : body->state.records) {
         if (record == nullptr || !record->supersedes.has_value()) {
@@ -88,8 +99,8 @@ const RegistryLimits& Snapshot::bounds() const noexcept {
 
 namespace {
 
-[[nodiscard]] AssetView make_view(const IndexedState& state, std::size_t index) {
-    const AssetRecord& record = *state.records[index];
+[[nodiscard]] AssetView make_view(const std::shared_ptr<const RegistryBody>& body, std::size_t index) {
+    const AssetRecord& record = *body->state.records[index];
     AssetView view;
     view.id = record.id;
     view.asset_class = record.asset_class;
@@ -103,6 +114,7 @@ namespace {
     view.supersedes = record.supersedes;
     view.provenance = &record.provenance;
     view.history = &record.history;
+    view.owner = body;
     return view;
 }
 
@@ -116,7 +128,7 @@ std::optional<AssetView> Snapshot::find(const AssetId& id) const {
     if (!placement.found) {
         return std::nullopt;
     }
-    return make_view(body_->state, placement.index);
+    return make_view(body_, placement.index);
 }
 
 bool Snapshot::contains(const AssetId& id) const noexcept {
@@ -148,7 +160,7 @@ std::vector<AssetView> Snapshot::records() const {
     }
     result.reserve(body_->state.records.size());
     for (std::size_t index = 0; index < body_->state.records.size(); ++index) {
-        result.push_back(make_view(body_->state, index));
+        result.push_back(make_view(body_, index));
     }
     return result;
 }
@@ -196,6 +208,7 @@ InventorySummary Snapshot::summary() const {
     summary.total_assets = static_cast<std::uint64_t>(body_->state.records.size());
     summary.published_sequence = body_->sequence;
     summary.epoch = body_->epoch;
+    summary.assets_with_successor = static_cast<std::uint64_t>(body_->successor_count.size());
 
     std::map<AssetClass, std::uint64_t> class_counts;
     std::map<LifecycleState, std::uint64_t> lifecycle_counts;
@@ -222,9 +235,6 @@ InventorySummary Snapshot::summary() const {
         }
         if (record->supersedes.has_value()) {
             ++summary.assets_with_predecessor;
-            if (body_->state.find(record->supersedes->predecessor).found) {
-                ++summary.assets_with_successor;
-            }
         }
         summary.total_references += record->references.size();
         summary.total_provenance_steps += record->provenance.size();
@@ -252,13 +262,22 @@ ConflictReport Snapshot::audit_conflicts() const {
         return report;
     }
 
+    const SerialSuccession succession = serial_succession(body_->state);
     std::map<std::string, std::vector<std::size_t>> serial_claims;
     for (std::size_t index = 0; index < body_->state.records.size(); ++index) {
         const AssetRecord& record = *body_->state.records[index];
         serial_claims[record.serial_identity.canonical_key()].push_back(index);
     }
     for (const auto& claim : serial_claims) {
-        if (claim.second.size() > 1) {
+        // One original holder, replacements that name each other, and at most one of them in
+        // service: that is one physical serial passed on, not two assets claiming it.
+        const auto originals = std::count_if(claim.second.begin(), claim.second.end(), [&succession](std::size_t index) {
+            return !succession.successor[index];
+        });
+        const auto in_service = std::count_if(claim.second.begin(), claim.second.end(), [this](std::size_t index) {
+            return !is_terminal_lifecycle(body_->state.records[index]->state.lifecycle);
+        });
+        if (claim.second.size() > 1 && (originals != 1 || in_service > 1)) {
             report.duplicate_serial_keys.push_back(claim.first);
         }
         for (std::size_t first = 0; first < claim.second.size(); ++first) {
@@ -272,14 +291,27 @@ ConflictReport Snapshot::audit_conflicts() const {
         }
     }
 
+    // An asset is superseded in lineage when a successor names the identity generation it still
+    // holds; a reused identity is a new object that nothing has superseded yet.
+    std::vector<bool> superseded(body_->state.records.size(), false);
     for (const RecordPtr& record : body_->state.records) {
+        if (record == nullptr || !record->supersedes.has_value()) {
+            continue;
+        }
+        const RecordPlacement predecessor = body_->state.find(record->supersedes->predecessor);
+        if (!predecessor.found) {
+            report.dangling_predecessors.push_back(record->id);
+        } else if (body_->state.records[predecessor.index]->generation ==
+                   record->supersedes->predecessor_generation) {
+            superseded[predecessor.index] = true;
+        }
+    }
+    for (std::size_t index = 0; index < body_->state.records.size(); ++index) {
+        const RecordPtr& record = body_->state.records[index];
         if (record == nullptr) {
             continue;
         }
-        if (record->supersedes.has_value() && !body_->state.find(record->supersedes->predecessor).found) {
-            report.dangling_predecessors.push_back(record->id);
-        }
-        if (record->state.installation == InstallationState::Superseded &&
+        if ((superseded[index] || record->state.installation == InstallationState::Superseded) &&
             !is_terminal_lifecycle(record->state.lifecycle)) {
             report.supersession_state_mismatches.push_back(record->id);
         }
@@ -328,7 +360,11 @@ Outcome<LineageChain> Snapshot::lineage(const AssetId& id, std::size_t max_depth
         chain.predecessors.push_back(predecessor);
         cursor = predecessor;
         if (chain.predecessors.size() == effective_depth) {
-            chain.termination = LineageTermination::DepthLimitReached;
+            // The chain is a prefix only when the last ancestor has a predecessor of its own.
+            const RecordPlacement last = body_->state.find(cursor);
+            if (last.found && body_->state.records[last.index]->supersedes.has_value()) {
+                chain.termination = LineageTermination::DepthLimitReached;
+            }
         }
     }
 

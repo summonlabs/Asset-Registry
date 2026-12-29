@@ -292,6 +292,20 @@ void write_asset(internal::JsonWriter& writer, const AssetRecord& record, bool i
 // Import
 // ---------------------------------------------------------------------------
 
+/// The number of JSON values a document may carry. One record that uses every bound of its own
+/// is always admitted, and so is a batch of them up to the number of values the default bounds
+/// admit, so a small record bound cannot refuse a document that keeps every documented bound.
+[[nodiscard]] std::uint64_t value_bound(const RegistryLimits& bounds, std::uint64_t records) noexcept {
+    constexpr std::uint64_t kCeiling = 64'000'000;
+    const std::uint64_t attached =
+        bounds.max_labels_per_asset * std::uint64_t{3} + bounds.max_references_per_asset * std::uint64_t{4};
+    const std::uint64_t history =
+        std::min(bounds.max_generations_per_asset * std::min(attached + 24, kCeiling), kCeiling);
+    const std::uint64_t record =
+        std::min(attached + bounds.max_provenance_per_asset * std::uint64_t{10} + history + 64, kCeiling);
+    return std::max(records * std::uint64_t{64}, std::min(records * record, kCeiling)) + 64;
+}
+
 class DocumentReader {
 public:
     DocumentReader(const internal::JsonValue& root, const RegistryLimits& bounds) : root_(root), bounds_(bounds) {}
@@ -309,6 +323,12 @@ public:
         }
         if (marker->kind != internal::JsonValue::Kind::String || marker->text != "asset-registry-export") {
             return fail("the document marker does not identify an asset registry export");
+        }
+        if (const auto failure = reject_unknown_members(
+                root_, {"document", "schema_version", "registry_epoch", "published_sequence", "asset_count",
+                        "policy_fingerprint", "assets"});
+            !failure) {
+            return failure.error();
         }
         const internal::JsonValue* version = root_.find("schema_version");
         if (version == nullptr) {
@@ -329,6 +349,18 @@ public:
         }
         if (assets->kind != internal::JsonValue::Kind::Array) {
             return fail("assets must be an array");
+        }
+        if (const auto failure = check_integers(root_, {"registry_epoch", "published_sequence", "asset_count"});
+            !failure) {
+            return failure.error();
+        }
+        if (const internal::JsonValue* fingerprint = root_.find("policy_fingerprint");
+            fingerprint != nullptr && fingerprint->kind != internal::JsonValue::Kind::String) {
+            return fail("policy_fingerprint must be a string");
+        }
+        if (const internal::JsonValue* count = root_.find("asset_count");
+            count != nullptr && count->unsigned_value != assets->elements.size()) {
+            return fail("asset_count does not match the number of assets the document carries");
         }
         if (assets->elements.size() > bounds_.max_import_records) {
             return make_error(ErrorCode::ImportTruncated,
@@ -408,6 +440,133 @@ private:
             }
             if (!known) {
                 return Outcome<void>(fail("unknown member: " + entry.name));
+            }
+        }
+        return Outcome<void>{};
+    }
+
+    // The members below are not applied by an import. They are still part of the document, so
+    // they are held to the same rules as the members that are.
+
+    /// Optional members that must be canonical integers when they are present.
+    Outcome<void> check_integers(const internal::JsonValue& object, std::initializer_list<std::string_view> names) {
+        for (const std::string_view name : names) {
+            const internal::JsonValue* value = member(object, name);
+            if (value != nullptr && value->kind != internal::JsonValue::Kind::UInt) {
+                return Outcome<void>(fail("member must be a non-negative integer: " + std::string(name)));
+            }
+        }
+        return Outcome<void>{};
+    }
+
+    /// Reads an optional timestamp member; null and absent both mean "no timestamp".
+    [[nodiscard]] Outcome<std::optional<Timestamp>> optional_timestamp(const internal::JsonValue& object,
+                                                                       std::string_view name) {
+        auto text = optional_string(object, name);
+        if (!text) {
+            return text.error();
+        }
+        if (!text.value().has_value()) {
+            return std::optional<Timestamp>{};
+        }
+        const auto parsed = Timestamp::parse_rfc3339(*text.value());
+        if (!parsed.has_value()) {
+            return fail("member is not an RFC 3339 UTC timestamp: " + std::string(name));
+        }
+        return std::optional<Timestamp>(*parsed);
+    }
+
+    /// The elements of an optional array member, or null when it is absent.
+    [[nodiscard]] Outcome<const std::vector<internal::JsonValuePtr>*> optional_array(const internal::JsonValue& object,
+                                                                                    std::string_view name) {
+        const std::vector<internal::JsonValuePtr>* elements = nullptr;
+        const internal::JsonValue* value = member(object, name);
+        if (value != nullptr && value->kind != internal::JsonValue::Kind::Null) {
+            if (value->kind != internal::JsonValue::Kind::Array) {
+                return fail("member must be an array: " + std::string(name));
+            }
+            elements = &value->elements;
+        }
+        return elements;
+    }
+
+    Outcome<void> check_provenance_step(const internal::JsonValue& object) {
+        if (object.kind != internal::JsonValue::Kind::Object) {
+            return Outcome<void>(fail("each provenance step must be an object"));
+        }
+        if (const auto failure = reject_unknown_members(object, {"sequence", "epoch", "revision", "action", "origin",
+                                                                 "actor", "recorded_at", "reason", "change"});
+            !failure) {
+            return failure;
+        }
+        if (const auto failure = check_integers(object, {"sequence", "epoch", "revision"}); !failure) {
+            return failure;
+        }
+        for (const std::string_view name : {"action", "origin", "actor", "reason", "change"}) {
+            const auto text = optional_string(object, name);
+            if (!text) {
+                return Outcome<void>(text.error());
+            }
+            if (text.value().has_value() &&
+                ((name == "action" && !provenance_action_from_token(*text.value()).has_value()) ||
+                 (name == "origin" && !provenance_origin_from_token(*text.value()).has_value()))) {
+                return Outcome<void>(fail("provenance " + std::string(name) +
+                                          " is outside the permitted domain: " + *text.value()));
+            }
+        }
+        if (const auto recorded = optional_timestamp(object, "recorded_at"); !recorded) {
+            return Outcome<void>(recorded.error());
+        }
+        return Outcome<void>{};
+    }
+
+    Outcome<void> check_incarnation(const internal::JsonValue& object) {
+        if (object.kind != internal::JsonValue::Kind::Object) {
+            return Outcome<void>(fail("each history entry must be an object"));
+        }
+        if (const auto failure = reject_unknown_members(
+                object, {"generation", "asset_class", "final_revision", "closed_at", "closed_time", "serial_identity",
+                         "metadata", "references", "state"});
+            !failure) {
+            return failure;
+        }
+        if (const auto failure = check_integers(object, {"generation", "final_revision", "closed_at"}); !failure) {
+            return failure;
+        }
+        const auto class_text = optional_string(object, "asset_class");
+        if (!class_text) {
+            return Outcome<void>(class_text.error());
+        }
+        if (class_text.value().has_value() && !asset_class_from_token(*class_text.value()).has_value()) {
+            return Outcome<void>(fail("asset_class is outside the permitted domain: " + *class_text.value()));
+        }
+        if (const auto closed = optional_timestamp(object, "closed_time"); !closed) {
+            return Outcome<void>(closed.error());
+        }
+        if (const internal::JsonValue* serial = member(object, "serial_identity"); serial != nullptr) {
+            if (const auto identity = read_serial(*serial); !identity) {
+                return Outcome<void>(identity.error());
+            }
+        }
+        if (const internal::JsonValue* metadata = member(object, "metadata"); metadata != nullptr) {
+            if (const auto read = read_metadata(*metadata); !read) {
+                return Outcome<void>(read.error());
+            }
+        }
+        if (const internal::JsonValue* state = member(object, "state"); state != nullptr) {
+            if (const auto read = read_state(*state); !read) {
+                return Outcome<void>(read.error());
+            }
+        }
+        const auto references = optional_array(object, "references");
+        if (!references) {
+            return Outcome<void>(references.error());
+        }
+        if (references.value() != nullptr) {
+            for (const internal::JsonValuePtr& element : *references.value()) {
+                if (const auto reference = read_reference(*element); !reference) {
+                    return Outcome<void>(reference.error());
+                }
             }
         }
         return Outcome<void>{};
@@ -636,8 +795,12 @@ private:
         }
         if (const auto failure = reject_unknown_members(
                 object, {"asset_id", "asset_class", "generation", "revision", "last_sequence", "serial_identity",
-                         "serial_key", "metadata", "state", "references", "supersedes", "provenance", "history"});
+                         "serial_key", "metadata", "state", "references", "supersedes", "observed_at", "provenance",
+                         "history"});
             !failure) {
+            return failure.error();
+        }
+        if (const auto failure = check_integers(object, {"generation", "revision", "last_sequence"}); !failure) {
             return failure.error();
         }
         ImportedAsset imported;
@@ -678,7 +841,10 @@ private:
             if (key->kind != internal::JsonValue::Kind::String) {
                 return fail("serial_key must be a string");
             }
-            if (key->text != imported.serial_identity.canonical_key()) {
+            // A manufacturer that holds the separator had a key without an escape in released exports.
+            if (key->text != imported.serial_identity.canonical_key() &&
+                key->text != imported.serial_identity.manufacturer().comparison_key() + "/" +
+                                 imported.serial_identity.serial().comparison_key()) {
                 return fail("serial_key does not match the supplied serial identity");
             }
         }
@@ -740,6 +906,13 @@ private:
                 return fail("supersedes.asset_id is not a canonical identifier");
             }
             imported.supersedes = *predecessor;
+            if (const auto failure = check_integers(*supersedes, {"generation", "final_revision", "linked_at"});
+                !failure) {
+                return failure.error();
+            }
+            if (const auto note = optional_string(*supersedes, "note"); !note) {
+                return note.error();
+            }
             if (const internal::JsonValue* cause = member(*supersedes, "cause"); cause != nullptr) {
                 if (cause->kind != internal::JsonValue::Kind::String) {
                     return fail("supersedes.cause must be a string");
@@ -752,13 +925,32 @@ private:
             }
         }
 
-        const internal::JsonValue* observed = member(object, "observed_at");
-        if (observed != nullptr && observed->kind == internal::JsonValue::Kind::String) {
-            const auto parsed = Timestamp::parse_rfc3339(observed->text);
-            if (!parsed.has_value()) {
-                return fail("observed_at is not an RFC 3339 UTC timestamp");
+        const auto observed = optional_timestamp(object, "observed_at");
+        if (!observed) {
+            return observed.error();
+        }
+        imported.observed_at = observed.value();
+        const auto provenance = optional_array(object, "provenance");
+        if (!provenance) {
+            return provenance.error();
+        }
+        if (provenance.value() != nullptr) {
+            for (const internal::JsonValuePtr& step : *provenance.value()) {
+                if (const auto failure = check_provenance_step(*step); !failure) {
+                    return failure.error();
+                }
             }
-            imported.observed_at = *parsed;
+        }
+        const auto history = optional_array(object, "history");
+        if (!history) {
+            return history.error();
+        }
+        if (history.value() != nullptr) {
+            for (const internal::JsonValuePtr& incarnation : *history.value()) {
+                if (const auto failure = check_incarnation(*incarnation); !failure) {
+                    return failure.error();
+                }
+            }
         }
         return imported;
     }
@@ -894,7 +1086,8 @@ Outcome<std::vector<ImportedAsset>> parse_import_json(std::string_view document,
                           "the import document exceeds the configured byte bound of " +
                               std::to_string(bounds.max_document_bytes));
     }
-    auto parsed = internal::parse_json(document, bounds.max_traversal_depth, bounds.max_import_records * 64ULL + 64ULL);
+    auto parsed =
+        internal::parse_json(document, bounds.max_traversal_depth, value_bound(bounds, bounds.max_import_records));
     if (!parsed) {
         return parsed.error();
     }
@@ -911,7 +1104,8 @@ Outcome<ImportedAsset> parse_import_asset_json(std::string_view object, const Re
                           "the asset document exceeds the configured byte bound of " +
                               std::to_string(bounds.max_document_bytes));
     }
-    auto parsed = internal::parse_json(object, bounds.max_traversal_depth, 4096);
+    auto parsed = internal::parse_json(object, bounds.max_traversal_depth,
+                                       std::max<std::uint64_t>(value_bound(bounds, 1), 4096));
     if (!parsed) {
         return parsed.error();
     }

@@ -85,6 +85,17 @@ struct IndexedState {
     [[nodiscard]] std::size_t writer_slot_for_insert(const WriterId& writer) const noexcept;
 };
 
+/// Links between records that carry the same serial identity. A replacement may keep the
+/// serial of the retired asset it names, so such a pair is one claim and not a duplicate.
+struct SerialSuccession {
+    /// The record names a predecessor with its own serial identity.
+    std::vector<bool> successor;
+    /// Another record with the same serial identity names the record as its predecessor.
+    std::vector<bool> replaced;
+};
+
+[[nodiscard]] SerialSuccession serial_succession(const IndexedState& state);
+
 /// Derived index set over an IndexedState.
 struct SecondaryIndices {
     TransactionSequence sequence;

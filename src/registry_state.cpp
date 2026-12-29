@@ -57,6 +57,24 @@ std::size_t IndexedState::writer_slot_for_insert(const WriterId& writer) const n
     return slot;
 }
 
+SerialSuccession serial_succession(const IndexedState& state) {
+    SerialSuccession succession;
+    succession.successor.assign(state.records.size(), false);
+    succession.replaced.assign(state.records.size(), false);
+    for (std::size_t index = 0; index < state.records.size(); ++index) {
+        const RecordPtr& record = state.records[index];
+        if (record == nullptr || !record->supersedes.has_value()) {
+            continue;
+        }
+        const RecordPlacement predecessor = state.find(record->supersedes->predecessor);
+        if (predecessor.found && state.records[predecessor.index]->serial_identity == record->serial_identity) {
+            succession.successor[index] = true;
+            succession.replaced[predecessor.index] = true;
+        }
+    }
+    return succession;
+}
+
 bool record_matches(const AssetRecord& record, const QueryFilter& filter) {
     if (filter.asset_class.has_value() && record.asset_class != *filter.asset_class) {
         return false;

@@ -51,18 +51,15 @@ std::optional<WriterId> WriterId::create(std::string_view text) {
 
 WriterId WriterId::generate(std::string_view prefix) {
     const Outcome<AssetId> generated = AssetId::generate();
-    WriterId identifier;
-    std::string text(prefix);
-    if (text.empty()) {
-        text = "writer";
+    if (!generated.has_value()) {
+        return WriterId{};
     }
+    std::string text(prefix.empty() ? std::string_view("writer") : prefix);
     text += '-';
-    text += generated.has_value() ? generated.value().to_compact_string() : std::string("unavailable");
-    if (text.size() > limits::kMaxWriterIdBytes) {
-        text.resize(limits::kMaxWriterIdBytes);
-    }
-    identifier.text_ = std::move(text);
-    return identifier;
+    text += generated.value().to_compact_string();
+    // The same rules as for every other writer identity: a store refuses to load a writer that
+    // breaks them, and cutting an overlong text would cut the random part that makes it unique.
+    return create(text).value_or(WriterId{});
 }
 
 std::optional<LocationId> LocationId::create(std::string_view text) {

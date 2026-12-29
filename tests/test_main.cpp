@@ -75,11 +75,16 @@ std::uint64_t failure_count() noexcept {
 
 int run_all(int argc, char** argv) {
     std::string filter;
+    std::string only_case;
     bool list_only = false;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
         if (argument == "--list") {
             list_only = true;
+            continue;
+        }
+        if (argument == "--case" && index + 1 < argc) {
+            only_case = argv[++index];
             continue;
         }
         if (argument.rfind("--filter=", 0) == 0) {
@@ -101,7 +106,8 @@ int run_all(int argc, char** argv) {
     std::uint64_t skipped = 0;
     for (const TestCase& test : cases()) {
         const std::string full = test.suite + "." + test.name;
-        if (!filter.empty() && full.find(filter) == std::string::npos) {
+        if ((!filter.empty() && full.find(filter) == std::string::npos) ||
+            (!only_case.empty() && test.name != only_case)) {
             ++skipped;
             continue;
         }
@@ -119,6 +125,10 @@ int run_all(int argc, char** argv) {
         if (state().failures == before && !state().quiet) {
             report("ok   " + full);
         }
+    }
+    if (executed == 0) {
+        report("no case matches");
+        return 2;
     }
     std::string summary = "ran " + std::to_string(executed) + " case(s)";
     if (skipped > 0) {

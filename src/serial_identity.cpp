@@ -10,15 +10,18 @@ namespace {
 
 constexpr char kComponentSeparator[] = "//";
 
+/// What release 1.0.0 stored as a component: the rules of create() without the ones for a single
+/// line and without the one for a trailing separator character.
+[[nodiscard]] bool is_recorded_component(std::string_view text, std::size_t max_bytes,
+                                         std::size_t max_code_points) noexcept {
+    return !text.empty() && text.size() <= max_bytes && utf8_code_point_count(text) <= max_code_points &&
+           validate_utf8(text, false) == Utf8Status::Valid &&
+           text.find(kComponentSeparator) == std::string_view::npos;
+}
+
 [[nodiscard]] std::optional<std::string> validate_component(std::string_view text, std::size_t max_bytes,
                                                             std::size_t max_code_points) {
-    if (text.empty()) {
-        return std::nullopt;
-    }
-    if (text.size() > max_bytes || utf8_code_point_count(text) > max_code_points) {
-        return std::nullopt;
-    }
-    if (validate_utf8(text, false) != Utf8Status::Valid) {
+    if (!is_display_text(text, max_bytes) || utf8_code_point_count(text) > max_code_points) {
         return std::nullopt;
     }
     if (text.find(kComponentSeparator) != std::string_view::npos) {
@@ -78,22 +81,60 @@ std::optional<ModelIdentity> ModelIdentity::create(std::string_view text) {
 std::optional<SerialIdentity> SerialIdentity::create(const ManufacturerIdentity& manufacturer,
                                                      const SerialNumber& serial,
                                                      const std::optional<ModelIdentity>& model) {
-    if (manufacturer.empty() || serial.empty()) {
+    if (manufacturer.empty() || serial.empty() || (model.has_value() && model->empty())) {
         return std::nullopt;
     }
+    // "A/" + "B" is written "A///B", which reads back as "A" + "/B".
+    if (manufacturer.name().back() == '/' || (model.has_value() && serial.text().back() == '/')) {
+        return std::nullopt;
+    }
+    return assemble(manufacturer, serial, model);
+}
+
+SerialIdentity SerialIdentity::assemble(const ManufacturerIdentity& manufacturer, const SerialNumber& serial,
+                                        const std::optional<ModelIdentity>& model) {
+    const bool ambiguous = manufacturer.comparison_key().find('/') != std::string::npos;
     SerialIdentity identity;
     identity.manufacturer_ = manufacturer;
     identity.serial_ = serial;
     identity.model_ = model;
-    identity.canonical_key_.reserve(manufacturer.comparison_key().size() + 1 + serial.comparison_key().size());
+    identity.canonical_key_.reserve(manufacturer.comparison_key().size() + 2 + serial.comparison_key().size());
     identity.canonical_key_ = manufacturer.comparison_key();
-    identity.canonical_key_ += '/';
+    identity.canonical_key_ += ambiguous ? "  " : "/";
     identity.canonical_key_ += serial.comparison_key();
     return identity;
 }
 
+std::optional<SerialIdentity> SerialIdentity::restore(std::string_view manufacturer, std::string_view serial,
+                                                      const std::optional<std::string>& model) {
+    if (!is_recorded_component(manufacturer, limits::kMaxManufacturerBytes, limits::kManufacturerCodePoints) ||
+        !is_recorded_component(serial, limits::kMaxSerialNumberBytes, limits::kSerialNumberCodePoints) ||
+        serial.find_first_of("\r\n") != std::string_view::npos ||
+        (model.has_value() && !is_recorded_component(*model, limits::kMaxModelBytes, limits::kModelCodePoints))) {
+        return std::nullopt;
+    }
+    ManufacturerIdentity manufacturer_part;
+    manufacturer_part.name_ = std::string(manufacturer);
+    manufacturer_part.comparison_key_ = make_comparison_key(manufacturer);
+    SerialNumber serial_part;
+    serial_part.text_ = std::string(serial);
+    serial_part.comparison_key_ = make_comparison_key(serial);
+    std::optional<ModelIdentity> model_part;
+    if (model.has_value()) {
+        model_part.emplace();
+        model_part->text_ = *model;
+        model_part->comparison_key_ = make_comparison_key(*model);
+    }
+    if (manufacturer_part.comparison_key_.empty() || serial_part.comparison_key_.empty() ||
+        (model_part.has_value() && model_part->comparison_key_.empty())) {
+        return std::nullopt;
+    }
+    return assemble(manufacturer_part, serial_part, model_part);
+}
+
 std::optional<SerialIdentity> SerialIdentity::parse(std::string_view text) {
-    if (text.empty() || text.size() > limits::kMaxManufacturerBytes + limits::kMaxSerialNumberBytes + 8) {
+    if (text.empty() ||
+        text.size() > limits::kMaxManufacturerBytes + limits::kMaxSerialNumberBytes + limits::kMaxModelBytes + 4) {
         return std::nullopt;
     }
     const std::size_t first = text.find(kComponentSeparator);

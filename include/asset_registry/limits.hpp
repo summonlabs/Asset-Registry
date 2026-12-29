@@ -33,9 +33,9 @@ struct RegistryLimits {
     std::size_t max_label_value_bytes = 256;
 
     /// Maximum number of provenance steps retained in memory per asset. The
-    /// durable store retains the same number; exceeding it is rejected with
-    /// ProvenanceLimitExceeded rather than silently discarding authority
-    /// evidence.
+    /// durable store retains the same number. At the bound the oldest middle steps
+    /// are replaced by one compaction step that states how many it replaced, while
+    /// the origin and the newest steps are kept.
     std::uint32_t max_provenance_per_asset = 4096;
 
     /// Maximum number of identity generations retained in history for one

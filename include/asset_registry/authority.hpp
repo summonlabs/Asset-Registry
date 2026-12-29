@@ -61,6 +61,9 @@ public:
     [[nodiscard]] RegistryEpoch epoch() const noexcept { return epoch_; }
     [[nodiscard]] const std::optional<Timestamp>& expires_at() const noexcept { return expires_at_; }
     [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+    /// The registry or store instance that minted the token, zero for a token nobody minted.
+    /// Writer, generation, and epoch repeat between stores; this number does not, within a process.
+    [[nodiscard]] std::uint64_t issuer() const noexcept { return issuer_; }
 
     /// True when the value carries a writer and a grant generation. It says
     /// nothing about whether the grant is still live; only the registry can
@@ -73,11 +76,14 @@ private:
     friend class AssetRegistry;
     friend class Store;
 
+    [[nodiscard]] static std::uint64_t next_issuer() noexcept;
+
     WriterId writer_;
     AuthorityGeneration generation_;
     RegistryEpoch epoch_;
     std::optional<Timestamp> expires_at_;
     std::string reason_;
+    std::uint64_t issuer_ = 0;
 };
 
 /// Whether a mutation is allowed to proceed without a live registry token.

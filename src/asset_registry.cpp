@@ -27,6 +27,7 @@
 #include "asset_registry/asset_registry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -76,6 +77,8 @@ struct RegistryImpl {
     };
     std::map<std::string, Grant> grants;
     AuthorityGeneration next_grant{1};
+    /// Names this instance in the tokens a detached registry mints.
+    std::uint64_t issuer = 0;
     RegistryEpoch epoch{1};
     std::atomic_bool closed{false};
 
@@ -173,6 +176,18 @@ void append_field(std::string& target, std::string_view value) {
     return material;
 }
 
+/// What the released patch material leaves out: whether notes are part of the patch, and where
+/// the labels to set end and the keys to remove begin.
+[[nodiscard]] std::string material_patch_shape(const MetadataPatch& patch) {
+    std::string material;
+    append_field(material, patch.owner.has_value() ? "set" : "unset");
+    append_field(material, patch.site.has_value() ? "set" : "unset");
+    append_field(material, patch.notes.has_value() ? "set" : "unset");
+    append_field(material, std::to_string(patch.set_labels.size()));
+    append_field(material, std::to_string(patch.remove_labels.size()));
+    return material;
+}
+
 [[nodiscard]] std::string material_placement(const PlacementChange& change) {
     std::string material;
     append_field(material, change.location.has_value() ? change.location->text() : std::string());
@@ -217,6 +232,16 @@ void append_field(std::string& target, std::string_view value) {
     change += to_string(to);
     return change;
 }
+
+/// Caller text inside the message of a rejection. A recorded rejection is durable and is replayed
+/// with the same words, so text the store could not read back is described instead of repeated.
+[[nodiscard]] std::string quotable(std::string_view text) {
+    constexpr std::size_t kMaxQuotedBytes = 128;
+    if (text.size() <= kMaxQuotedBytes && validate_utf8(text, true) == Utf8Status::Valid) {
+        return std::string(text);
+    }
+    return "(" + std::to_string(text.size()) + " bytes that cannot be quoted)";
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -234,7 +259,7 @@ void append_field(std::string& target, std::string_view value) {
     if (!impl.detached()) {
         return StoreAccess::token_is_live(*impl.store, token);
     }
-    if (!(token.epoch() == impl.epoch)) {
+    if (token.issuer() != impl.issuer || !(token.epoch() == impl.epoch)) {
         return false;
     }
     const auto found = impl.grants.find(grant_key(token.writer(), token.generation()));
@@ -247,9 +272,37 @@ void append_field(std::string& target, std::string_view value) {
     return true;
 }
 
+/// Why a token that is not live is refused.
+[[nodiscard]] Error dead_token_error(const RegistryImpl& impl, const AuthorityToken& token) {
+    if (!impl.detached()) {
+        if (!impl.store->is_open()) {
+            return reject(ErrorCode::RegistryClosed, "the backing store is closed");
+        }
+        if (!(token.epoch() == StoreAccess::current_epoch(*impl.store))) {
+            return reject(ErrorCode::StaleAuthorityEpoch,
+                          "the authority token was minted under an earlier store epoch; the store has been "
+                          "reopened since it was issued");
+        }
+        if (token.expires_at().has_value() &&
+            SystemClock{}.now().unix_nanos() > token.expires_at()->unix_nanos()) {
+            return reject(ErrorCode::AuthorityExpired, "the lifetime of the authority grant has ended");
+        }
+    }
+    return reject(ErrorCode::AuthorityRevoked, "the authority token is not live for this registry");
+}
+
+[[nodiscard]] Error closed_error() { return reject(ErrorCode::RegistryClosed, "the registry is closed"); }
+
 // ---------------------------------------------------------------------------
 // Idempotency bookkeeping
 // ---------------------------------------------------------------------------
+
+/// The two forms of a request fingerprint. A record written now carries `exact`; `released` is what
+/// version 1.0.0 recorded for the same request, so that its attempts stay replayable.
+struct RequestFingerprint {
+    std::array<std::uint8_t, 16> exact{};
+    std::array<std::uint8_t, 16> released{};
+};
 
 enum class SequenceDecision { Apply, Replay };
 
@@ -261,11 +314,11 @@ struct SequenceVerdict {
 
 /// Decides whether a request is a fresh mutation or a replay of one already
 /// applied, and refuses anything it cannot prove safe.
-[[nodiscard]] SequenceVerdict classify_sequence(IndexedState& state, const RegistryLimits& bounds,
-                                                const WriterId& writer, const MutationEnvelope& envelope,
-                                                const std::array<std::uint8_t, 16>& fingerprint) {
+[[nodiscard]] SequenceVerdict classify_sequence(const IndexedState& state, const WriterId& writer,
+                                                const MutationEnvelope& envelope,
+                                                const RequestFingerprint& fingerprint) {
     SequenceVerdict verdict;
-    internal::StoredWriter* tracker = state.find_writer(writer);
+    const internal::StoredWriter* tracker = state.find_writer(writer);
     if (tracker == nullptr) {
         // A writer with no recorded history may present any sequence it likes, because
         // there is nothing recorded against it to replay: the rule everywhere else is
@@ -274,19 +327,7 @@ struct SequenceVerdict {
         // here would refuse a writer whose attempts were all rejected before they
         // reached the transaction — an invalid request would poison the session that
         // sent it — and it would refuse a writer whose record was evicted to keep the
-        // writer table bounded, which the eviction below relies on being able to do.
-        if (state.writers.size() >= bounds.max_tracked_writers) {
-            // Evicting the writer with the lowest high-water mark keeps the table
-            // bounded. Nothing the evicted writer already applied can be replayed,
-            // because a replay needs a retained idempotency record.
-            auto victim = state.writers.begin();
-            for (auto iterator = state.writers.begin(); iterator != state.writers.end(); ++iterator) {
-                if (iterator->high_water < victim->high_water) {
-                    victim = iterator;
-                }
-            }
-            state.writers.erase(victim);
-        }
+        // writer table bounded, which record_outcome relies on being able to do.
         return verdict;
     }
 
@@ -309,7 +350,7 @@ struct SequenceVerdict {
             verdict.error.with_detail("recorded_key", record.key);
             return verdict;
         }
-        if (record.fingerprint != fingerprint) {
+        if (record.fingerprint != fingerprint.exact && record.fingerprint != fingerprint.released) {
             verdict.error = reject(ErrorCode::IdempotencyConflict,
                                    "the idempotency key was reused for a different request");
             return verdict;
@@ -330,6 +371,18 @@ void record_outcome(IndexedState& state, const RegistryLimits& bounds, const Wri
                     internal::StoredIdempotency outcome) {
     internal::StoredWriter* tracker = state.find_writer(writer);
     if (tracker == nullptr) {
+        if (state.writers.size() >= bounds.max_tracked_writers) {
+            // Evicting the writer with the lowest high-water mark keeps the table
+            // bounded. Nothing the evicted writer already applied can be replayed,
+            // because a replay needs a retained idempotency record.
+            auto victim = state.writers.begin();
+            for (auto iterator = state.writers.begin(); iterator != state.writers.end(); ++iterator) {
+                if (iterator->high_water < victim->high_water) {
+                    victim = iterator;
+                }
+            }
+            state.writers.erase(victim);
+        }
         internal::StoredWriter fresh;
         fresh.writer = writer;
         fresh.high_water = MutationSequence(0);
@@ -415,6 +468,64 @@ void record_outcome(IndexedState& state, const RegistryLimits& bounds, const Wri
     return std::nullopt;
 }
 
+/// At most one location, one rack, and one external object of a kind, the rule attach_reference
+/// applies. Expects the canonical order.
+[[nodiscard]] std::optional<Error> check_single_references(const std::vector<Reference>& references) {
+    for (std::size_t index = 1; index < references.size(); ++index) {
+        const Reference& previous = references[index - 1];
+        const Reference& reference = references[index];
+        if (previous.kind() != reference.kind() || reference.kind() == Reference::Kind::Capability ||
+            (reference.kind() == Reference::Kind::ExternalObject &&
+             previous.external_object().kind() != reference.external_object().kind())) {
+            continue;
+        }
+        return reject(ErrorCode::AliasConflict,
+                      "the record would carry two references of one kind: " + previous.canonical() + " and " +
+                          reference.canonical());
+    }
+    return std::nullopt;
+}
+
+/// True when both lists name the same targets with the same evidence. Reference equality alone
+/// compares the target only.
+[[nodiscard]] bool same_references(const std::vector<Reference>& left, const std::vector<Reference>& right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                      [](const Reference& first, const Reference& second) {
+                          return first == second && first.evidence() == second.evidence();
+                      });
+}
+
+/// True when both identities are spelled alike, model included. Identity equality alone compares
+/// the collision key.
+[[nodiscard]] bool same_serial_spelling(const SerialIdentity& left, const SerialIdentity& right) {
+    return left == right && material_serial(left) == material_serial(right);
+}
+
+/// Refuses a value a typed request can hold although nothing spells it: a default-constructed owner
+/// or site, or a number outside its enumeration. The store could write it but never read it back.
+[[nodiscard]] std::optional<Error> check_storable(const AssetRecord& record) {
+    if (record.metadata.owner.has_value() && record.metadata.owner->text().empty()) {
+        return reject(ErrorCode::MalformedOwnerId, "the owner reference is empty; an unknown owner is left absent");
+    }
+    if (record.metadata.site.has_value() && record.metadata.site->text().empty()) {
+        return reject(ErrorCode::MalformedLocationReference,
+                      "the site reference is empty; an unknown site is left absent");
+    }
+    bool declared = lifecycle_state_from_token(to_string(record.state.lifecycle)) == record.state.lifecycle &&
+                    installation_state_from_token(to_string(record.state.installation)) == record.state.installation;
+    for (const Reference& reference : record.references) {
+        declared = declared && reference_evidence_from_token(to_string(reference.evidence())) == reference.evidence();
+    }
+    if (record.supersedes.has_value()) {
+        const ReplacementCause cause = record.supersedes->cause;
+        declared = declared && replacement_cause_from_token(to_string(cause)) == cause;
+    }
+    if (!declared) {
+        return reject(ErrorCode::InvalidInput, "the request carries a value outside its enumeration");
+    }
+    return std::nullopt;
+}
+
 /// Appends a provenance step, compacting the middle of the history when the
 /// retained bound is reached.
 ///
@@ -438,8 +549,11 @@ void push_provenance(AssetRecord& record, const RegistryLimits& bounds, Provenan
     }
     constexpr std::string_view kMarker = "compacted ";
     std::uint64_t dropped = 0;
+    // The reason alone does not identify the marker: a writer may give any reason. No mutation
+    // writes this change text.
     const bool marker_present = record.provenance.size() >= 2 &&
-                                record.provenance[1].reason.rfind(kMarker, 0) == 0;
+                                record.provenance[1].reason.rfind(kMarker, 0) == 0 &&
+                                record.provenance[1].change.rfind("retained_provenance=", 0) == 0;
     if (marker_present) {
         const std::string_view text(record.provenance[1].reason);
         const std::size_t space = text.find(' ', kMarker.size());
@@ -497,7 +611,8 @@ void push_provenance(AssetRecord& record, const RegistryLimits& bounds, Provenan
 
 [[nodiscard]] ProvenanceStep make_step(TransactionSequence sequence, RegistryEpoch epoch, AssetRevision revision,
                                        ProvenanceAction action, ProvenanceOrigin origin, const ActorRef& actor,
-                                       const Timestamp& now, std::string reason, std::string change) {
+                                       const std::optional<Timestamp>& now, std::string reason,
+                                       std::string change) {
     ProvenanceStep step;
     step.sequence = sequence;
     step.epoch = epoch;
@@ -538,7 +653,11 @@ void push_provenance(AssetRecord& record, const RegistryLimits& bounds, Provenan
 [[nodiscard]] AssetId derive_asset_id(AssetClass asset_class, const SerialIdentity& identity) {
     std::string name = std::string(to_string(asset_class));
     name += '|';
-    name += identity.canonical_key();
+    // Spelled out instead of taken from the collision key, so that no change to that key can
+    // change a derived identity.
+    name += identity.manufacturer().comparison_key();
+    name += '/';
+    name += identity.serial().comparison_key();
     return internal::uuid_v5(internal::asset_namespace_uuid(), name);
 }
 
@@ -590,15 +709,22 @@ struct ChangeText {
 /// command can forget a stage.
 class Txn {
 public:
+    /// `request_shape` is what the released material does not say about the request.
     Txn(RegistryImpl& impl, WriterSession& session, const MutationEnvelope& envelope, std::string_view domain,
-        std::string_view request_material)
+        std::string_view request_material, std::string_view request_shape = {})
         : impl_(impl),
           session_(session),
           envelope_(envelope),
           lock_(impl.commit_mutex),
           base_(read_published(impl)),
           working_(base_->state),
-          fingerprint_(internal::request_fingerprint(domain, request_material)) {}
+          fingerprint_{internal::request_fingerprint(domain, request_material),
+                       internal::request_fingerprint(domain, request_material)} {
+        if (!request_shape.empty()) {
+            fingerprint_.exact =
+                internal::request_fingerprint(domain, join_fields({"exact", request_material, request_shape}));
+        }
+    }
 
     Txn(const Txn&) = delete;
     Txn& operator=(const Txn&) = delete;
@@ -638,15 +764,11 @@ public:
             }
         }
         if (!token_is_live(impl_, session_.token())) {
-            failure_ = impl_.detached()
-                           ? reject(ErrorCode::AuthorityRevoked, "the authority token is not live for this registry")
-                           : reject(ErrorCode::StaleAuthorityEpoch,
-                                    "the authority token was minted under an earlier store epoch; the store has been "
-                                    "reopened since it was issued");
+            failure_ = dead_token_error(impl_, session_.token());
             return false;
         }
 
-        SequenceVerdict verdict = classify_sequence(working_, impl_.bounds, session_.writer(), envelope_, fingerprint_);
+        SequenceVerdict verdict = classify_sequence(working_, session_.writer(), envelope_, fingerprint_);
         if (verdict.decision == SequenceDecision::Replay) {
             replay_ = verdict.replay;
             return true;
@@ -655,6 +777,7 @@ public:
             failure_ = std::move(verdict.error);
             return false;
         }
+        admitted_ = true;
         return true;
     }
 
@@ -687,25 +810,54 @@ public:
     void store(std::shared_ptr<const AssetRecord> record) {
         const RecordPlacement placement = working_.find(record->id);
         if (placement.found) {
+            changed_ = true;
+            if (claims_.has_value()) {
+                const auto range =
+                    claims_->equal_range(working_.records[placement.index]->serial_identity.canonical_key());
+                for (auto claim = range.first; claim != range.second; ++claim) {
+                    if (claim->second == record->id) {
+                        claims_->erase(claim);
+                        break;
+                    }
+                }
+                claims_->emplace(record->serial_identity.canonical_key(), record->id);
+            }
             working_.replace_at(placement.index, std::move(record));
         }
     }
 
-    /// Adds a new record and rebuilds the identity index, because an insertion
-    /// shifts every slot after it.
+    /// Adds a new record in canonical order.
     void insert(std::shared_ptr<const AssetRecord> record) {
+        changed_ = true;
+        if (claims_.has_value()) {
+            claims_->emplace(record->serial_identity.canonical_key(), record->id);
+        }
         (void)working_.insert(std::move(record));
-        refresh_serial_index();
     }
 
-    /// The record that currently claims a serial identity, if any.
-    [[nodiscard]] std::optional<AssetId> serial_claimant(const SerialIdentity& identity) const {
-        const auto& index = serial_view();
-        const auto found = index.find(identity.canonical_key());
-        if (found == index.end() || found->second >= working_.ids.size()) {
-            return std::nullopt;
+    /// Every record other than `self` that carries a serial identity in the working state,
+    /// ascending. A retired asset and its replacement may share one, and the published index
+    /// names only the first of them.
+    [[nodiscard]] std::vector<AssetId> serial_claimants(const SerialIdentity& identity, const AssetId& self) {
+        std::vector<AssetId> claimants;
+        if (!claims_.has_value()) {
+            if (!changed_ && base_->serial_index.find(identity.canonical_key()) == base_->serial_index.end()) {
+                return claimants;
+            }
+            claims_.emplace();
+            claims_->reserve(working_.records.size());
+            for (const RecordPtr& record : working_.records) {
+                claims_->emplace(record->serial_identity.canonical_key(), record->id);
+            }
         }
-        return working_.ids[found->second];
+        const auto range = claims_->equal_range(identity.canonical_key());
+        for (auto claim = range.first; claim != range.second; ++claim) {
+            if (!(claim->second == self)) {
+                claimants.push_back(claim->second);
+            }
+        }
+        std::sort(claimants.begin(), claimants.end());
+        return claimants;
     }
 
     /// Validates every modified record with the same predicate the durable store
@@ -723,8 +875,18 @@ public:
                 return reject(ErrorCode::InternalInvariantViolation,
                               "a mutation reported touching a record that is not present");
             }
-            const auto validation =
-                validate_asset_record(*working_.records[placement.index], impl_.bounds, impl_.policy.consistency);
+            const AssetRecord& record = *working_.records[placement.index];
+            if (const auto failure = check_storable(record); failure.has_value()) {
+                return *failure;
+            }
+            // A record accepted under other rules is judged by the rules in force once it changes.
+            if (const auto consistency = check_state_consistency(record.state.lifecycle, record.state.installation,
+                                                                 impl_.policy.consistency);
+                consistency.has_value()) {
+                return reject(ErrorCode::LifecycleInvariantViolation,
+                              "the record is in a state the policy in force refuses: " + *consistency);
+            }
+            const auto validation = validate_asset_record(record, impl_.bounds, impl_.policy.consistency);
             if (validation.has_value()) {
                 return reject(ErrorCode::InternalInvariantViolation,
                               "the mutation would produce an invalid record: " + *validation);
@@ -749,7 +911,7 @@ public:
         // first mutation and be refused.
         internal::StoredIdempotency outcome = outcome_of(revision, subject);
         outcome.outcome_kind = kind;
-        record_outcome(working_, impl_.bounds, session_.writer(), envelope_, fingerprint_, std::move(outcome));
+        record_outcome(working_, impl_.bounds, session_.writer(), envelope_, fingerprint_.exact, std::move(outcome));
         auto published = publish(next_sequence());
         if (!published) {
             return published.error();
@@ -762,29 +924,28 @@ public:
     /// changed state. A failure to record is deliberately not propagated: the
     /// mutation did not happen either way, and the caller is told the original
     /// reason.
-    void record_rejection(const Error& error) {
-        if (impl_.closed.load() || published_) {
+    ///
+    /// Only an attempt begin() admitted is recorded. A caller without live authority must not
+    /// move a writer's sequence, a malformed envelope has no storable key, and a sequence at or
+    /// below the high-water mark already has its outcome.
+    void record_rejection(const Error& error) { record_without_change(outcome_of_error(error)); }
+
+    /// Records an outcome that changed no record. Nothing the attempt did to its working copy is
+    /// published with it. After a failed publication the outcome is unknown to the caller, so
+    /// nothing is recorded and a retry is applied.
+    void record_without_change(internal::StoredIdempotency outcome) {
+        if (!admitted_ || impl_.closed.load() || publication_attempted_) {
             return;
         }
-        record_outcome(working_, impl_.bounds, session_.writer(), envelope_, fingerprint_, outcome_of_error(error));
+        working_ = base_->state;
+        record_outcome(working_, impl_.bounds, session_.writer(), envelope_, fingerprint_.exact, std::move(outcome));
         auto recorded = publish(next_sequence());
         (void)recorded;
     }
 
 private:
-    [[nodiscard]] const std::unordered_map<std::string, std::size_t>& serial_view() const {
-        return rebuilt_serial_.empty() ? base_->serial_index : rebuilt_serial_;
-    }
-
-    void refresh_serial_index() {
-        rebuilt_serial_.clear();
-        rebuilt_serial_.reserve(working_.records.size());
-        for (std::size_t slot = 0; slot < working_.records.size(); ++slot) {
-            rebuilt_serial_.emplace(working_.records[slot]->serial_identity.canonical_key(), slot);
-        }
-    }
-
     Outcome<TransactionSequence> publish(TransactionSequence expected) {
+        publication_attempted_ = true;
         if (!impl_.detached()) {
             internal::StorePayload payload;
             payload.policy = impl_.policy;
@@ -802,7 +963,6 @@ private:
             install_published(impl_, detail::make_body(impl_.policy, impl_.bounds,
                                                        StoreAccess::current_epoch(*impl_.store), committed.value(),
                                                        working_));
-            published_ = true;
             return committed.value();
         }
         install_published(impl_, detail::make_body(impl_.policy, impl_.bounds, impl_.epoch, expected, working_));
@@ -815,13 +975,18 @@ private:
     std::unique_lock<std::mutex> lock_;
     std::shared_ptr<const RegistryBody> base_;
     IndexedState working_;
-    std::array<std::uint8_t, 16> fingerprint_{};
-    std::unordered_map<std::string, std::size_t> rebuilt_serial_;
+    RequestFingerprint fingerprint_;
+    /// Serial identity key -> claiming records of the working state, built on first need.
+    std::optional<std::unordered_multimap<std::string, AssetId>> claims_;
+    /// True once the working state holds a record the base state does not.
+    bool changed_ = false;
     const internal::StoredIdempotency* replay_ = nullptr;
     Error failure_;
-    /// True once this attempt has published a generation, so a mutation can never
+    /// True once begin() accepted authority, envelope, and sequence of a fresh attempt.
+    bool admitted_ = false;
+    /// True once this attempt has tried to publish a generation, so a mutation can never
     /// publish twice and a late rejection cannot overwrite a published outcome.
-    bool published_ = false;
+    bool publication_attempted_ = false;
 };
 
 /// Shared shape of every record mutation: replay, lookup, expectation check,
@@ -832,8 +997,12 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
                                             const MutationEnvelope& envelope, std::string_view domain,
                                             std::string_view request_material, const AssetId& id,
                                             RevisionExpectation expected_revision,
-                                            GenerationExpectation expected_generation, Mutator&& mutator) {
-    Txn txn(impl, session, envelope, domain, request_material);
+                                            GenerationExpectation expected_generation, Mutator&& mutator,
+                                            std::string_view request_shape = {}) {
+    const std::string shape =
+        join_fields({request_shape, expected_revision.has_value() ? expected_revision->to_string() : std::string("any"),
+                     expected_generation.has_value() ? expected_generation->to_string() : std::string("any")});
+    Txn txn(impl, session, envelope, domain, request_material, shape);
     if (!txn.begin()) {
         txn.record_rejection(txn.failure());
         return txn.failure();
@@ -856,6 +1025,13 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
         error.with_subject(id.to_string());
         txn.record_rejection(error);
         return error;
+    }
+    std::string revision_note;
+    if (impl.policy.revision_check == RevisionCheckPolicy::RecordOnly && expected_revision.has_value() &&
+        !(existing->revision == *expected_revision)) {
+        revision_note = ";expected_revision=" + expected_revision->to_string() +
+                        ";observed_revision=" + existing->revision.to_string();
+        expected_revision.reset();
     }
     if (const auto failure = check_expectations(*existing, expected_revision, expected_generation);
         failure.has_value()) {
@@ -884,13 +1060,15 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
     }
     push_provenance(*updated, impl.bounds,
                     make_step(txn.next_sequence(), txn.epoch(), *revision, change.value().action,
-                              ProvenanceOrigin::ApiMutation, actor, now, txn.reason(), change.value().text));
+                              ProvenanceOrigin::ApiMutation, actor, now, txn.reason(),
+                              change.value().text + revision_note));
     txn.store(std::move(updated));
 
     Touched touched;
     touched.add(id);
     const auto published = txn.commit(*revision, id, touched.ids());
     if (!published) {
+        txn.record_rejection(published.error());
         return published.error();
     }
     MutationResult result;
@@ -908,7 +1086,8 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
 /// Validates and canonicalises a register request, so the fingerprint covers the
 /// canonical spelling rather than the caller's ordering of labels and references.
 [[nodiscard]] Outcome<RegisterAssetRequest> canonicalise_register(RegisterAssetRequest request,
-                                                                 const RegistryLimits& bounds) {
+                                                                 const RegistryLimits& bounds,
+                                                                 const StateConsistencyRules& rules) {
     if (request.id_mode == AssetIdMode::CallerSupplied) {
         if (request.id.is_nil()) {
             return reject(ErrorCode::MalformedAssetId,
@@ -955,13 +1134,15 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
     if (const auto failure = canonicalise_references(request.references, bounds); failure.has_value()) {
         return *failure;
     }
+    if (const auto failure = check_single_references(request.references); failure.has_value()) {
+        return *failure;
+    }
     if (request.supersession_note.size() > limits::kMaxReplacementReasonBytes ||
         validate_utf8(request.supersession_note, true) != Utf8Status::Valid) {
         return reject(ErrorCode::MalformedText,
                       "the replacement note is too long or is not structurally valid UTF-8");
     }
-    if (const auto consistency =
-            check_state_consistency(request.lifecycle, request.installation, default_consistency_rules());
+    if (const auto consistency = check_state_consistency(request.lifecycle, request.installation, rules);
         consistency.has_value()) {
         return reject(ErrorCode::LifecycleInvariantViolation,
                       "the requested initial state violates the consistency rules: " + *consistency);
@@ -977,7 +1158,10 @@ Outcome<MutationResult> run_record_mutation(RegistryImpl& impl, WriterSession& s
 
 Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, const MutationEnvelope& envelope,
                                                       const RegisterAssetRequest& request) {
-    auto canonical = canonicalise_register(request, impl_->bounds);
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
+    auto canonical = canonicalise_register(request, impl_->bounds, impl_->policy.consistency);
     if (!canonical) {
         return canonical.error();
     }
@@ -998,6 +1182,11 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
         result.revision = AssetRevision(recorded.revision);
         result.idempotent_replay = true;
         result.derived_identity = prepared.id_mode == AssetIdMode::DerivedFromSerialIdentity;
+        if (recorded.outcome_kind == internal::StoredOutcomeKind::Revision) {
+            // The attempt found its asset already present, which only the derived mode answers.
+            result.id = derive_asset_id(prepared.asset_class, prepared.serial_identity);
+            result.already_present = true;
+        }
         return result;
     }
 
@@ -1015,6 +1204,14 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
     }
 
     if (const auto existing = txn.load(id); existing.has_value()) {
+        if (derived && impl_->policy.model_conflict == ModelConflictPolicy::Reject &&
+            existing->serial_identity.model_conflicts_with(prepared.serial_identity)) {
+            Error error(ErrorCode::DuplicateSerialIdentity,
+                        "the manufacturer and serial are already claimed by a record whose model differs");
+            error.with_subject(id.to_string());
+            txn.record_rejection(error);
+            return error;
+        }
         if (derived && existing->serial_identity == prepared.serial_identity &&
             existing->asset_class == prepared.asset_class) {
             // The same physical object under the same derivation: a re-import,
@@ -1024,6 +1221,7 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
             result.revision = existing->revision;
             result.already_present = true;
             result.derived_identity = true;
+            txn.record_without_change(outcome_of(existing->revision, id));
             return result;
         }
         Error error(ErrorCode::DuplicateAssetId, "the canonical identity is already claimed by another record");
@@ -1037,10 +1235,10 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
         return error;
     }
 
-    const std::optional<AssetId> claimant = txn.serial_claimant(prepared.serial_identity);
+    const std::vector<AssetId> claimants = txn.serial_claimants(prepared.serial_identity, id);
     std::optional<AssetRecord> predecessor;
-    if (claimant.has_value()) {
-        const auto holder = txn.load(*claimant);
+    for (const AssetId& claimant : claimants) {
+        const auto holder = txn.load(claimant);
         if (!holder.has_value()) {
             return reject(ErrorCode::InternalInvariantViolation,
                           "the serial identity index names a record that is not present");
@@ -1049,7 +1247,7 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
             holder->serial_identity.model_conflicts_with(prepared.serial_identity)) {
             Error error(ErrorCode::DuplicateSerialIdentity,
                         "the manufacturer and serial are already claimed by a record whose model differs");
-            error.with_subject(claimant->to_string());
+            error.with_subject(claimant.to_string());
             txn.record_rejection(error);
             return error;
         }
@@ -1057,8 +1255,8 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
             Error error(ErrorCode::DuplicateSerialIdentity,
                         "the manufacturer and serial identity is already claimed by another asset; a duplicate "
                         "identity is rejected rather than stored");
-            error.with_subject(claimant->to_string());
-            error.with_detail("existing_asset", claimant->to_string());
+            error.with_subject(claimant.to_string());
+            error.with_detail("existing_asset", claimant.to_string());
             txn.record_rejection(error);
             return error;
         }
@@ -1066,19 +1264,21 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
             Error error(ErrorCode::DuplicateSerialIdentity,
                         "the serial identity is claimed by an asset that is not in a terminal lifecycle state, so "
                         "a replacement is not permitted");
-            error.with_subject(claimant->to_string());
+            error.with_subject(claimant.to_string());
             txn.record_rejection(error);
             return error;
         }
-        if (!prepared.supersedes.has_value() || !(*prepared.supersedes == *claimant)) {
-            Error error(ErrorCode::DuplicateSerialIdentity,
-                        "the serial identity is claimed by a retired asset; a replacement registration must "
-                        "declare that asset as its predecessor");
-            error.with_subject(claimant->to_string());
-            txn.record_rejection(error);
-            return error;
+        if (prepared.supersedes.has_value() && *prepared.supersedes == claimant) {
+            predecessor = holder;
         }
-        predecessor = holder;
+    }
+    if (!claimants.empty() && !predecessor.has_value()) {
+        Error error(ErrorCode::DuplicateSerialIdentity,
+                    "the serial identity is claimed by a retired asset; a replacement registration must "
+                    "declare that asset as its predecessor");
+        error.with_subject(claimants.front().to_string());
+        txn.record_rejection(error);
+        return error;
     }
 
     std::optional<ReplacementLink> link;
@@ -1176,6 +1376,10 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
                                            ActorRef::writer(txn.writer()), SystemClock{}.now(),
                                            txn.reason().empty() ? std::string("asset registered") : txn.reason(),
                                            std::string("origin=new")));
+    if (const auto failure = check_storable(*record); failure.has_value()) {
+        txn.record_rejection(*failure);
+        return *failure;
+    }
     if (const auto validation = validate_asset_record(*record, impl_->bounds, impl_->policy.consistency);
         validation.has_value()) {
         const Error error =
@@ -1199,6 +1403,7 @@ Outcome<RegisterResult> AssetRegistry::register_asset(WriterSession& session, co
     const auto published = txn.commit(AssetRevision(1), id, touched.ids(),
                                       internal::StoredOutcomeKind::RegisteredAsset);
     if (!published) {
+        txn.record_rejection(published.error());
         return published.error();
     }
     RegisterResult result;
@@ -1273,7 +1478,7 @@ Outcome<MutationResult> AssetRegistry::update_metadata(WriterSession& session, c
             }
             for (const std::string& key : patch.remove_labels) {
                 if (!is_label_key(key)) {
-                    return reject(ErrorCode::MalformedLabelKey, "label key violates label syntax: " + key);
+                    return reject(ErrorCode::MalformedLabelKey, "label key violates label syntax: " + quotable(key));
                 }
                 const auto before = updated.labels.size();
                 updated.labels.erase(std::remove_if(updated.labels.begin(), updated.labels.end(),
@@ -1286,7 +1491,8 @@ Outcome<MutationResult> AssetRegistry::update_metadata(WriterSession& session, c
             }
             for (const auto& entry : patch.set_labels) {
                 if (!is_label_key(entry.first)) {
-                    return reject(ErrorCode::MalformedLabelKey, "label key violates label syntax: " + entry.first);
+                    return reject(ErrorCode::MalformedLabelKey,
+                                  "label key violates label syntax: " + quotable(entry.first));
                 }
                 if (entry.second.size() > txn.bounds().max_label_value_bytes ||
                     validate_utf8(entry.second, true) != Utf8Status::Valid) {
@@ -1294,6 +1500,14 @@ Outcome<MutationResult> AssetRegistry::update_metadata(WriterSession& session, c
                 }
                 const auto position = std::find_if(updated.labels.begin(), updated.labels.end(),
                                                    [&entry](const auto& item) { return item.first == entry.first; });
+                if (entry.second.empty()) {
+                    if (position == updated.labels.end()) {
+                        return reject(ErrorCode::AssetNotFound, "the record has no label with key: " + entry.first);
+                    }
+                    updated.labels.erase(position);
+                    note("label-" + entry.first);
+                    continue;
+                }
                 if (position == updated.labels.end()) {
                     updated.labels.emplace_back(entry.first, entry.second);
                 } else {
@@ -1313,12 +1527,16 @@ Outcome<MutationResult> AssetRegistry::update_metadata(WriterSession& session, c
             text.action = owner_changed ? ProvenanceAction::OwnerChanged : ProvenanceAction::MetadataUpdated;
             text.text = change.empty() ? std::string("metadata") : std::move(change);
             return text;
-        });
+        },
+        material_patch_shape(patch));
 }
 
 Outcome<MutationResult> AssetRegistry::reclassify_asset(WriterSession& session, const MutationEnvelope& envelope,
                                                         const AssetId& id, RevisionExpectation expected,
                                                         AssetClass new_class) {
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
     if (!is_known(new_class)) {
         return reject(ErrorCode::UnknownAssetClass,
                       "the target class must be a known physical class; downstream consumers key physical "
@@ -1349,6 +1567,9 @@ Outcome<MutationResult> AssetRegistry::update_serial_identity(WriterSession& ses
                                                               const MutationEnvelope& envelope, const AssetId& id,
                                                               RevisionExpectation expected,
                                                               const SerialIdentity& identity) {
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
     if (identity.empty()) {
         return reject(ErrorCode::MalformedSerialIdentity,
                       "the new serial identity must carry a manufacturer and a serial number");
@@ -1361,15 +1582,18 @@ Outcome<MutationResult> AssetRegistry::update_serial_identity(WriterSession& ses
             (void)actor;
             (void)now;
             (void)revision;
-            if (record.serial_identity == identity) {
+            if (same_serial_spelling(record.serial_identity, identity)) {
                 return reject(ErrorCode::InvalidInput, "the record already carries that serial identity");
             }
-            const std::optional<AssetId> claimant = txn.serial_claimant(identity);
-            if (claimant.has_value() && !(*claimant == record.id)) {
-                Error error(ErrorCode::DuplicateSerialIdentity,
-                            "the serial identity is already claimed by another asset");
-                error.with_subject(claimant->to_string());
-                return error;
+            // A corrected spelling or model keeps the collision key, so it claims nothing new.
+            if (!(record.serial_identity == identity)) {
+                const std::vector<AssetId> claimants = txn.serial_claimants(identity, record.id);
+                if (!claimants.empty()) {
+                    Error error(ErrorCode::DuplicateSerialIdentity,
+                                "the serial identity is already claimed by another asset");
+                    error.with_subject(claimants.front().to_string());
+                    return error;
+                }
             }
             const std::string change =
                 "serial_identity=" + record.serial_identity.to_string() + "->" + identity.to_string();
@@ -1401,7 +1625,14 @@ Outcome<MutationResult> AssetRegistry::set_placement(WriterSession& session, con
                                               reference.external_object().kind() == "rack-unit";
                                    });
             };
-            if (change.units.has_value() && !change.rack.has_value() && !has_kind(Reference::Kind::Rack)) {
+            if ((change.location.has_value() && change.location->empty()) ||
+                (change.rack.has_value() && change.rack->empty())) {
+                return reject(change.rack.has_value() && change.rack->empty() ? ErrorCode::MalformedRackReference
+                                                                              : ErrorCode::MalformedLocationReference,
+                              "a placement reference must name its target");
+            }
+            if (change.units.has_value() && !change.rack.has_value() &&
+                (change.clear_rack || !has_kind(Reference::Kind::Rack))) {
                 return reject(ErrorCode::InvalidInput,
                               "a rack-unit span requires a rack reference on the record or in the same change");
             }
@@ -1479,7 +1710,7 @@ Outcome<MutationResult> AssetRegistry::set_placement(WriterSession& session, con
             if (const auto failure = canonicalise_references(updated, txn.bounds()); failure.has_value()) {
                 return *failure;
             }
-            if (updated == record.references) {
+            if (same_references(updated, record.references)) {
                 return reject(ErrorCode::InvalidInput, "the change would not alter the record's placement");
             }
             record.references = std::move(updated);
@@ -1489,14 +1720,6 @@ Outcome<MutationResult> AssetRegistry::set_placement(WriterSession& session, con
             return ChangeText{ProvenanceAction::PlacementChanged, std::move(text)};
         });
 }
-namespace {
-
-[[nodiscard]] bool has_reference_kind(const std::vector<Reference>& references, Reference::Kind kind) {
-    return std::any_of(references.begin(), references.end(),
-                       [kind](const Reference& reference) { return reference.kind() == kind; });
-}
-
-}  // namespace
 
 Outcome<MutationResult> AssetRegistry::transition_lifecycle(WriterSession& session, const MutationEnvelope& envelope,
                                                             const AssetId& id, RevisionExpectation expected,
@@ -1556,6 +1779,14 @@ Outcome<MutationResult> AssetRegistry::transition_installation(WriterSession& se
             }
             if (!is_legal_installation_transition(from, target)) {
                 Error error(ErrorCode::IllegalInstallationTransition, explain_installation_rejection(from, target));
+                error.with_subject(record.id.to_string());
+                return error;
+            }
+            if (target == InstallationState::Superseded && txn.policy().require_terminal_before_supersede &&
+                !is_terminal_lifecycle(record.state.lifecycle)) {
+                Error error(ErrorCode::LifecycleInvariantViolation,
+                            "an asset must be in a terminal lifecycle state before its installation can be "
+                            "superseded");
                 error.with_subject(record.id.to_string());
                 return error;
             }
@@ -1707,6 +1938,9 @@ Outcome<MutationResult> AssetRegistry::link_replacement(WriterSession& session, 
                                                         const AssetId& successor, RevisionExpectation expected,
                                                         const AssetId& predecessor, ReplacementCause cause,
                                                         std::string_view note) {
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
     if (successor == predecessor) {
         return reject(ErrorCode::SelfReplacementForbidden, "an asset cannot supersede itself");
     }
@@ -1788,6 +2022,9 @@ Outcome<MutationResult> AssetRegistry::link_replacement(WriterSession& session, 
 Outcome<MutationResult> AssetRegistry::reuse_identity(WriterSession& session, const MutationEnvelope& envelope,
                                                       const AssetId& id, RevisionExpectation expected,
                                                       const SerialIdentity& new_identity, AssetClass new_class) {
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
     if (!is_known(new_class)) {
         return reject(ErrorCode::UnknownAssetClass, "the new incarnation must carry a known physical class");
     }
@@ -1823,10 +2060,10 @@ Outcome<MutationResult> AssetRegistry::reuse_identity(WriterSession& session, co
                 error.with_subject(record.id.to_string());
                 return error;
             }
-            const std::optional<AssetId> claimant = txn.serial_claimant(new_identity);
-            if (claimant.has_value() && !(*claimant == record.id)) {
+            const std::vector<AssetId> claimants = txn.serial_claimants(new_identity, record.id);
+            if (!claimants.empty()) {
                 Error error(ErrorCode::DuplicateSerialIdentity, "the new serial identity is claimed by another asset");
-                error.with_subject(claimant->to_string());
+                error.with_subject(claimants.front().to_string());
                 return error;
             }
             const auto next_generation = record.generation.next();
@@ -1857,18 +2094,117 @@ Outcome<MutationResult> AssetRegistry::reuse_identity(WriterSession& session, co
             record.asset_class = new_class;
             record.serial_identity = new_identity;
             record.metadata = AssetMetadata{};
-            record.metadata.display_name = new_identity.to_string();
+            // Two long identity parts spell more than a display name may hold.
+            std::string display_name = new_identity.to_string();
+            if (display_name.size() > txn.bounds().max_display_name_bytes) {
+                std::size_t length = txn.bounds().max_display_name_bytes;
+                while (length > 0 && (static_cast<unsigned char>(display_name[length]) & 0xC0U) == 0x80U) {
+                    --length;
+                }
+                display_name.resize(length);
+            }
+            record.metadata.display_name = std::move(display_name);
             record.references.clear();
             record.state = AssetState{};
             record.supersedes.reset();
             return ChangeText{ProvenanceAction::IdentityReused, std::move(text)};
         });
 }
+
+namespace {
+
+/// The rules link_replacement applies, for a link a document carries. The predecessor is present.
+[[nodiscard]] std::optional<Error> check_imported_link(const Txn& txn, const ImportedAsset& imported) {
+    const auto target = txn.load(*imported.supersedes);
+    if (target.has_value() && txn.policy().require_terminal_before_supersede &&
+        !is_terminal_lifecycle(target->state.lifecycle)) {
+        return reject(ErrorCode::LifecycleInvariantViolation,
+                      "the record names a predecessor that is not in a terminal lifecycle state");
+    }
+    // A dangling claim recorded earlier may name this very record, so the chain is walked.
+    AssetId cursor = *imported.supersedes;
+    for (std::size_t hop = 0; hop <= limits::kMaxLineageDepth; ++hop) {
+        if (cursor == imported.id) {
+            return reject(ErrorCode::ReplacementCycleDetected, "the link would close a cycle in replacement lineage");
+        }
+        const auto current = txn.load(cursor);
+        if (!current.has_value() || !current->supersedes.has_value()) {
+            return std::nullopt;
+        }
+        cursor = current->supersedes->predecessor;
+    }
+    return reject(ErrorCode::LineageTraversalLimitExceeded,
+                  "the predecessor chain is longer than the traversal bound, so the link cannot be proved acyclic");
+}
+
+[[nodiscard]] std::optional<ReplacementLink> imported_link(const Txn& txn, const ImportedAsset& imported) {
+    const auto target = txn.load(*imported.supersedes);
+    if (!target.has_value()) {
+        return std::nullopt;
+    }
+    ReplacementLink link;
+    link.predecessor = target->id;
+    link.predecessor_generation = target->generation;
+    link.predecessor_final_revision = target->revision;
+    link.cause = imported.supersession_cause;
+    link.linked_at = txn.next_sequence();
+    return link;
+}
+
+/// The order a batch is applied in: the order of the document, except that a predecessor the
+/// document carries comes before its successor. Documents are ordered by identity, so a successor
+/// often comes first. A cycle inside the batch is cut, and its links then name an absent asset.
+[[nodiscard]] std::vector<std::size_t> import_order(const std::vector<ImportedAsset>& records) {
+    std::map<AssetId, std::size_t> first_index;
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        first_index.emplace(records[index].id, index);
+    }
+    std::vector<std::size_t> order;
+    order.reserve(records.size());
+    std::vector<bool> placed(records.size(), false);
+    std::vector<std::size_t> chain;
+    for (std::size_t start = 0; start < records.size(); ++start) {
+        for (std::size_t index = start; !placed[index];) {
+            placed[index] = true;
+            chain.push_back(index);
+            if (!records[index].supersedes.has_value()) {
+                break;
+            }
+            const auto predecessor = first_index.find(*records[index].supersedes);
+            if (predecessor == first_index.end()) {
+                break;
+            }
+            index = predecessor->second;
+        }
+        order.insert(order.end(), chain.rbegin(), chain.rend());
+        chain.clear();
+    }
+    return order;
+}
+
+/// Validates a record a batch is about to store, so that a record the commit would refuse is
+/// reported on its own instead of failing the accepted rest of the batch.
+[[nodiscard]] std::optional<Error> check_imported_record(const Txn& txn, const AssetRecord& record) {
+    if (const auto failure = check_storable(record); failure.has_value()) {
+        return failure;
+    }
+    if (const auto validation = validate_asset_record(record, txn.bounds(), txn.policy().consistency);
+        validation.has_value()) {
+        return reject(ErrorCode::ImportRecordInvalid, "the record would be invalid: " + *validation);
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const MutationEnvelope& envelope,
                                                    const std::vector<ImportedAsset>& records,
                                                    const ImportOptions& options) {
     ImportReport report;
     report.records_seen = static_cast<std::uint64_t>(records.size());
+    if (impl_->closed.load()) {
+        return closed_error();
+    }
     if (records.size() > impl_->bounds.max_import_records) {
         return reject(ErrorCode::CapacityExceeded,
                       "the batch carries more records than the configured import bound");
@@ -1895,7 +2231,14 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
         append_field(material, to_string(record.supersession_cause));
     }
 
-    Txn txn(*impl_, session, envelope, "import_assets", material);
+    std::string shape;
+    append_field(shape, std::to_string(records.size()));
+    for (const ImportedAsset& record : records) {
+        append_field(shape, record.observed_at.has_value() ? std::to_string(record.observed_at->unix_nanos())
+                                                           : std::string("unknown"));
+    }
+
+    Txn txn(*impl_, session, envelope, "import_assets", material, shape);
     if (!txn.begin()) {
         txn.record_rejection(txn.failure());
         return txn.failure();
@@ -1911,9 +2254,7 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
     }
 
     const ActorRef actor = ActorRef::writer(txn.writer());
-    const Timestamp now = SystemClock{}.now();
     Touched touched;
-    std::vector<std::string> batch_serial_claims;
     // Identities this batch has already handled. One batch applies each record at most
     // once: a second occurrence of the same identity would either mutate a record the batch
     // has already mutated — two provenance steps carrying one transaction sequence, which
@@ -1921,7 +2262,7 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
     // decided. A batch is a set of records, and a repeat is reported rather than merged.
     std::vector<AssetId> batch_ids;
 
-    for (std::size_t index = 0; index < records.size(); ++index) {
+    for (const std::size_t index : import_order(records)) {
         const ImportedAsset& imported = records[index];
         const auto reject_record = [&](ErrorCode code, std::string message) -> std::optional<Error> {
             ImportRejection rejection;
@@ -1992,9 +2333,8 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
             }
             continue;
         }
-        // A record may only supersede an asset that already exists. Rejecting the
-        // rest keeps lineage acyclic by construction: a link can never point
-        // forward at a record that is still being imported.
+        // A record may only supersede an asset that already exists, in this registry or
+        // earlier in the order the batch is applied in.
         if (imported.supersedes.has_value()) {
             if (*imported.supersedes == imported.id) {
                 if (const auto failure = reject_record(ErrorCode::SelfReplacementForbidden,
@@ -2030,6 +2370,12 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
             }
             continue;
         }
+        if (const auto failure = check_single_references(references); failure.has_value()) {
+            if (const auto rejected = reject_record(failure->code(), failure->message()); rejected.has_value()) {
+                return *rejected;
+            }
+            continue;
+        }
         std::vector<std::pair<std::string, std::string>> labels = imported.metadata.labels;
         if (const auto failure = canonicalise_labels(labels, impl_->bounds); failure.has_value()) {
             if (const auto rejected = reject_record(failure->code(), failure->message()); rejected.has_value()) {
@@ -2038,9 +2384,23 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
             continue;
         }
 
-        const std::optional<AssetId> claimant = txn.serial_claimant(imported.serial_identity);
-        const bool serial_conflict = claimant.has_value() && !(*claimant == imported.id);
         const auto existing = txn.load(imported.id);
+        // A record that keeps its serial identity claims nothing new, and a new record may share
+        // one under the rule register_asset applies to a replacement.
+        bool serial_conflict = false;
+        if (!(existing.has_value() && existing->serial_identity == imported.serial_identity)) {
+            const std::vector<AssetId> claimants = txn.serial_claimants(imported.serial_identity, imported.id);
+            bool replaces = !existing.has_value() && imported.supersedes.has_value() &&
+                            impl_->policy.serial_collision == SerialCollisionPolicy::AllowReplacementOfTerminal &&
+                            std::find(claimants.begin(), claimants.end(), *imported.supersedes) != claimants.end();
+            for (const AssetId& claimant : claimants) {
+                const auto holder = txn.load(claimant);
+                replaces = replaces && holder.has_value() && is_terminal_lifecycle(holder->state.lifecycle) &&
+                           !(impl_->policy.model_conflict == ModelConflictPolicy::Reject &&
+                             holder->serial_identity.model_conflicts_with(imported.serial_identity));
+            }
+            serial_conflict = !claimants.empty() && !replaces;
+        }
 
         if (existing.has_value()) {
             if (options.conflict == ImportConflictPolicy::Reject) {
@@ -2064,13 +2424,45 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
                 }
                 continue;
             }
+            const bool link_added = imported.supersedes.has_value() && !existing->supersedes.has_value();
+            if (existing->supersedes.has_value() && imported.supersedes.has_value() &&
+                !(existing->supersedes->predecessor == *imported.supersedes)) {
+                if (const auto failure = reject_record(ErrorCode::AliasConflict,
+                                                       "the record already declares a different predecessor");
+                    failure.has_value()) {
+                    return *failure;
+                }
+                continue;
+            }
             AssetMetadata metadata = imported.metadata;
             metadata.labels = std::move(labels);
-            if (existing->metadata == metadata && existing->references == references &&
+            if (existing->metadata == metadata && same_references(existing->references, references) &&
                 existing->state == imported.state && existing->asset_class == imported.asset_class &&
-                existing->serial_identity == imported.serial_identity) {
+                same_serial_spelling(existing->serial_identity, imported.serial_identity) && !link_added) {
                 ++report.records_skipped;
                 continue;
+            }
+            // A document declares a state without the steps that led there, but no document
+            // returns an asset from a terminal state.
+            if (is_terminal_lifecycle(existing->state.lifecycle) &&
+                existing->state.lifecycle != imported.state.lifecycle &&
+                !is_legal_lifecycle_transition(existing->state.lifecycle, imported.state.lifecycle)) {
+                if (const auto failure = reject_record(
+                        ErrorCode::IllegalLifecycleTransition,
+                        explain_lifecycle_rejection(existing->state.lifecycle, imported.state.lifecycle));
+                    failure.has_value()) {
+                    return *failure;
+                }
+                continue;
+            }
+            if (link_added) {
+                if (const auto failure = check_imported_link(txn, imported); failure.has_value()) {
+                    if (const auto rejected = reject_record(failure->code(), failure->message());
+                        rejected.has_value()) {
+                        return *rejected;
+                    }
+                    continue;
+                }
             }
             const auto revision = existing->revision.next();
             if (!revision.has_value()) {
@@ -2087,12 +2479,21 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
             updated->metadata = std::move(metadata);
             updated->references = std::move(references);
             updated->state = imported.state;
+            if (link_added) {
+                updated->supersedes = imported_link(txn, imported);
+            }
             push_provenance(*updated, impl_->bounds,
                             make_step(txn.next_sequence(), txn.epoch(), *revision,
                                       ProvenanceAction::MetadataUpdated, ProvenanceOrigin::Import, actor,
-                                      imported.observed_at.has_value() ? *imported.observed_at : now,
+                                      imported.observed_at,
                                       options.source.empty() ? std::string("imported") : options.source,
                                       std::string("import=update")));
+            if (const auto failure = check_imported_record(txn, *updated); failure.has_value()) {
+                if (const auto rejected = reject_record(failure->code(), failure->message()); rejected.has_value()) {
+                    return *rejected;
+                }
+                continue;
+            }
             txn.store(std::move(updated));
             touched.add(imported.id);
             ++report.records_updated;
@@ -2117,15 +2518,6 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
             }
             continue;
         }
-        if (std::find(batch_serial_claims.begin(), batch_serial_claims.end(),
-                      imported.serial_identity.canonical_key()) != batch_serial_claims.end()) {
-            if (const auto failure = reject_record(ErrorCode::DuplicateSerialIdentity,
-                                                   "the batch imports the same serial identity twice");
-                failure.has_value()) {
-                return *failure;
-            }
-            continue;
-        }
 
         auto record = std::make_shared<AssetRecord>();
         record->id = imported.id;
@@ -2139,32 +2531,25 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
         record->references = std::move(references);
         record->state = imported.state;
         if (imported.supersedes.has_value()) {
-            const auto target = txn.load(*imported.supersedes);
-            if (target.has_value()) {
-                ReplacementLink link;
-                link.predecessor = target->id;
-                link.predecessor_generation = target->generation;
-                link.predecessor_final_revision = target->revision;
-                link.cause = imported.supersession_cause;
-                link.linked_at = txn.next_sequence();
-                record->supersedes = std::move(link);
+            if (const auto failure = check_imported_link(txn, imported); failure.has_value()) {
+                if (const auto rejected = reject_record(failure->code(), failure->message()); rejected.has_value()) {
+                    return *rejected;
+                }
+                continue;
             }
+            record->supersedes = imported_link(txn, imported);
         }
         record->provenance.push_back(make_step(txn.next_sequence(), txn.epoch(), AssetRevision(1),
                                                ProvenanceAction::Registered, ProvenanceOrigin::Import, actor,
-                                               imported.observed_at.has_value() ? *imported.observed_at : now,
+                                               imported.observed_at,
                                                options.source.empty() ? std::string("imported") : options.source,
                                                std::string("origin=import")));
-        if (const auto validation = validate_asset_record(*record, impl_->bounds, impl_->policy.consistency);
-            validation.has_value()) {
-            if (const auto failure = reject_record(ErrorCode::ImportRecordInvalid,
-                                                   "the record would be invalid: " + *validation);
-                failure.has_value()) {
-                return *failure;
+        if (const auto failure = check_imported_record(txn, *record); failure.has_value()) {
+            if (const auto rejected = reject_record(failure->code(), failure->message()); rejected.has_value()) {
+                return *rejected;
             }
             continue;
         }
-        batch_serial_claims.push_back(record->serial_identity.canonical_key());
         const AssetId inserted_id = record->id;
         txn.insert(std::move(record));
         touched.add(inserted_id);
@@ -2172,6 +2557,10 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
         report.references_dropped += dropped;
     }
 
+    std::sort(report.rejections.begin(), report.rejections.end(),
+              [](const ImportRejection& left, const ImportRejection& right) {
+                  return left.record_index < right.record_index;
+              });
     if (touched.ids().empty()) {
         // Nothing was accepted. The batch is not a mutation, so no transaction
         // identity is consumed and the caller sees exactly which records failed.
@@ -2182,7 +2571,8 @@ Outcome<ImportReport> AssetRegistry::import_assets(WriterSession& session, const
         return report;
     }
 
-    const auto published = txn.commit(AssetRevision(1), AssetId{}, touched.ids());
+    // The outcome of a batch is the transaction it was published at.
+    const auto published = txn.commit(AssetRevision(txn.next_sequence().value()), AssetId{}, touched.ids());
     if (!published) {
         return published.error();
     }
@@ -2217,10 +2607,14 @@ Outcome<std::shared_ptr<AssetRegistry>> AssetRegistry::create_detached(const Reg
     if (const auto failure = validate_limits(bounds); failure.has_value()) {
         return reject(ErrorCode::InvalidLimits, "registry bounds are not usable: " + *failure);
     }
+    if (const auto failure = validate_policy(policy); failure.has_value()) {
+        return reject(ErrorCode::InvalidConfiguration, "registry policy is not usable: " + *failure);
+    }
     auto registry = std::shared_ptr<AssetRegistry>(new AssetRegistry());
     registry->impl_->policy = policy;
     registry->impl_->bounds = bounds;
     registry->impl_->authority_mode = AuthorityMode::LocalAuthority;
+    registry->impl_->issuer = AuthorityToken::next_issuer();
     registry->impl_->epoch = RegistryEpoch(1);
     install_published(*registry->impl_,
                       detail::make_body(policy, bounds, RegistryEpoch(1), TransactionSequence(0), IndexedState{}));
@@ -2331,9 +2725,27 @@ Outcome<WriterSession> AssetRegistry::open_writer(const WriterId& writer, const 
     if (writer.empty()) {
         return reject(ErrorCode::MalformedWriterId, "a writer identity is required; WriterId::generate mints one");
     }
+    const std::lock_guard<std::mutex> guard(impl_->commit_mutex);
+    if (impl_->closed.load()) {
+        return reject(ErrorCode::RegistryClosed, "cannot open a writer on a closed registry");
+    }
+    if (writer.text() == "system") {
+        return reject(ErrorCode::MalformedWriterId,
+                      "the writer identity 'system' is reserved: provenance attributes it to the registry itself");
+    }
+    // A writer that has mutated this inventory before continues from its recorded
+    // high-water mark, so a request reissued after a restart is recognised as a
+    // retry rather than applied a second time.
     WriterSession session = WriterSession::create(writer);
+    {
+        const std::shared_ptr<const RegistryBody> body = read_published(*impl_);
+        const internal::StoredWriter* tracker = body->state.find_writer(writer);
+        const auto next = tracker == nullptr ? std::nullopt : tracker->high_water.next();
+        if (next.has_value()) {
+            session = WriterSession::resume(writer, *next);
+        }
+    }
     if (impl_->detached()) {
-        const std::lock_guard<std::mutex> guard(impl_->commit_mutex);
         if (options.reason.size() > limits::kMaxReasonBytes ||
             validate_utf8(options.reason, true) != Utf8Status::Valid) {
             return reject(ErrorCode::MalformedText, "authority grant reason violates text rules");
@@ -2342,13 +2754,17 @@ Outcome<WriterSession> AssetRegistry::open_writer(const WriterId& writer, const 
         token.writer_ = session.writer();
         token.generation_ = impl_->next_grant;
         token.epoch_ = impl_->epoch;
+        token.issuer_ = impl_->issuer;
         token.reason_ = options.reason;
         if (options.ttl_nanos.has_value()) {
             if (*options.ttl_nanos <= 0) {
                 return reject(ErrorCode::InvalidInput, "authority lifetime must be a positive duration");
             }
-            const Timestamp now = SystemClock{}.now();
-            const auto expiry = Timestamp::create(now.unix_nanos() + *options.ttl_nanos);
+            const std::int64_t now = SystemClock{}.now().unix_nanos();
+            // Checked before the addition: a sum beyond the range would wrap into the past.
+            const auto expiry = now > 0 && *options.ttl_nanos > Timestamp::kMaxUnixNanos - now
+                                    ? std::nullopt
+                                    : Timestamp::create(now + *options.ttl_nanos);
             if (!expiry.has_value()) {
                 return reject(ErrorCode::InvalidInput,
                               "authority lifetime extends beyond the representable timestamp range");
@@ -2369,31 +2785,37 @@ Outcome<WriterSession> AssetRegistry::open_writer(const WriterId& writer, const 
     if (!token) {
         return token.error();
     }
-    // A writer that has mutated this store before continues from its recorded
-    // high-water mark, so a request reissued after a restart is recognised as a
-    // retry rather than applied a second time.
-    const auto high_water = impl_->store->writer_high_water(session.writer());
-    if (high_water.has_value()) {
-        const auto next = high_water->next();
-        if (next.has_value()) {
-            session = WriterSession::resume(session.writer(), *next);
-        }
-    }
     session.attach_token(std::move(token).value());
     return session;
 }
 
 Outcome<void> AssetRegistry::close_writer(WriterSession& session) {
+    // Waits for a mutation in progress: once this returns, the session publishes nothing more.
+    const std::lock_guard<std::mutex> guard(impl_->commit_mutex);
     if (impl_->detached()) {
-        const std::lock_guard<std::mutex> guard(impl_->commit_mutex);
-        const auto found = impl_->grants.find(grant_key(session.writer(), session.token().generation()));
-        if (found != impl_->grants.end()) {
+        const auto found = impl_->grants.find(grant_key(session.token().writer(), session.token().generation()));
+        if (found != impl_->grants.end() && session.token().issuer() == impl_->issuer) {
             found->second.revoked = true;
             impl_->grants.erase(found);
         }
         return Outcome<void>{};
     }
     return impl_->store->revoke(session.token());
+}
+
+std::vector<MutationSequence> AssetRegistry::recorded_sequences(const WriterId& writer,
+                                                                std::string_view idempotency_key) const {
+    std::vector<MutationSequence> sequences;
+    const std::shared_ptr<const RegistryBody> body = read_published(*impl_);
+    const internal::StoredWriter* tracker = body->state.find_writer(writer);
+    if (tracker != nullptr) {
+        for (const internal::StoredIdempotency& record : tracker->records) {
+            if (record.key == idempotency_key) {
+                sequences.push_back(record.sequence);
+            }
+        }
+    }
+    return sequences;
 }
 
 }  // namespace asset_registry

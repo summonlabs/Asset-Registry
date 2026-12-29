@@ -249,8 +249,11 @@ target_include_directories(AssetRegistry
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+# A static library exports what it links, and these two exist in this build only.
 target_link_libraries(AssetRegistry
-    PRIVATE AssetRegistry::sanitizer AssetRegistry::warnings)
+    PRIVATE $<BUILD_INTERFACE:AssetRegistry::sanitizer> $<BUILD_INTERFACE:AssetRegistry::warnings>)
+find_package(Threads REQUIRED)
+target_link_libraries(AssetRegistry PRIVATE Threads::Threads)
 
 if(ASSET_REGISTRY_MSVC_ASAN_RUNTIME)
     target_compile_options(AssetRegistry PRIVATE /fsanitize=address /Zi)
@@ -273,6 +276,7 @@ target_include_directories(AssetRegistryStatic
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AssetRegistryStatic PRIVATE Threads::Threads)
 if(WIN32)
     target_link_libraries(AssetRegistryStatic PRIVATE bcrypt)
 endif()

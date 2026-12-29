@@ -10,8 +10,8 @@
 //   [ CRC-32 of payload    ]   (4 bytes, big-endian)
 //
 // The header carries a magic number, the format version, the schema version, the
-// generation sequence, the registry epoch, a CRC-32 over the first 40 header
-// bytes, and the declared payload length. Nothing is trusted before it is
+// generation sequence, the registry epoch, the declared payload length, a CRC-32
+// over the first 40 header bytes, and four reserved zero bytes. Nothing is trusted before it is
 // checked: the header CRC is verified first, then the declared payload length is
 // compared against the actual file size, and only then is the payload parsed.
 //
@@ -110,12 +110,15 @@ struct StorePayload {
     std::uint32_t predecessor_crc = 0;
 };
 
-/// Encodes a payload. Deterministic for a given payload value.
+/// Encodes a payload. Deterministic for a given payload value. A payload that
+/// decode_store_payload would refuse is refused here, so a commit cannot publish a
+/// generation the next open rejects.
 [[nodiscard]] Outcome<std::string> encode_store_payload(const StorePayload& payload, std::uint64_t max_bytes);
 
 struct DecodeLimits {
     RegistryLimits limits;
     std::uint64_t max_bytes = 0;
+    /// Bound on nested lists. A value below the depth of the schema counts as that depth.
     std::uint32_t max_depth = 64;
 };
 

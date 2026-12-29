@@ -143,6 +143,22 @@ std::string RegistryPolicy::to_canonical_string() const {
     return result;
 }
 
+std::optional<std::string> validate_policy(const RegistryPolicy& policy) {
+    if (policy.serial_collision > SerialCollisionPolicy::AllowReplacementOfTerminal) {
+        return std::string("serial_collision is outside its domain");
+    }
+    if (policy.identity_reuse > IdentityReusePolicy::AllowAfterTerminal) {
+        return std::string("identity_reuse is outside its domain");
+    }
+    if (policy.model_conflict > ModelConflictPolicy::Reject) {
+        return std::string("model_conflict is outside its domain");
+    }
+    if (policy.revision_check > RevisionCheckPolicy::RecordOnly) {
+        return std::string("revision_check is outside its domain");
+    }
+    return std::nullopt;
+}
+
 const RegistryPolicy& default_policy() noexcept {
     static const RegistryPolicy kPolicy{};
     return kPolicy;

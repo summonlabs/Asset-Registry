@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 #include "asset_registry/text.hpp"
 #include "crc32.hpp"
@@ -35,6 +36,11 @@ constexpr char kMagic[8] = {'A', 'S', 'S', 'E', 'T', 'R', 'G', 'Y'};
 /// and a root that declares any other number is not a payload this build produced.
 constexpr std::uint64_t kPayloadRootMembers = 9;
 
+/// Lists the schema nests at most: payload, records, record, history, incarnation, labels or
+/// references, label or reference. The depth belongs to the format, so a configured traversal
+/// bound below it does not make a payload unreadable.
+constexpr std::uint32_t kPayloadDepth = 7;
+
 constexpr std::size_t kOffsetMagic = 0;
 constexpr std::size_t kOffsetFormat = 8;
 constexpr std::size_t kOffsetSchema = 12;
@@ -42,21 +48,15 @@ constexpr std::size_t kOffsetSequence = 16;
 constexpr std::size_t kOffsetEpoch = 24;
 constexpr std::size_t kOffsetPayloadBytes = 32;
 constexpr std::size_t kOffsetHeaderCrc = 40;
+constexpr std::size_t kOffsetReserved = 44;
 
 [[nodiscard]] std::string tlv_failure(std::string_view where, TlvStatus status) {
     std::string message("durable payload is not decodable at ");
     message += where;
     message += ": ";
-    message += to_string(status);
+    // The framing was sound when a member carries a value its type refuses.
+    message += status == TlvStatus::Ok ? std::string_view("value_outside_its_domain") : to_string(status);
     return message;
-}
-
-/// Reads the fixed sequence of members a record-level container declares. The count
-/// comes from the encoded list header, so a container that is missing a member, has
-/// one too many, or nests a differently shaped element is rejected here rather than
-/// silently producing a partially populated value.
-[[nodiscard]] bool at_end(const TlvReader& reader) {
-    return !reader.ok();
 }
 
 [[nodiscard]] std::string tlv_failure(std::string_view where, const TlvReader& reader) {
@@ -110,6 +110,16 @@ void encode_asset_id(TlvWriter& writer, std::uint64_t tag_value, const AssetId& 
         return false;
     }
     return reader.read_unsigned_checked(maximum, value);
+}
+
+/// Reads the RFC 3339 text the encoder writes. The parser also takes a fraction of nine zeros,
+/// which is a second spelling of an instant on a full second.
+[[nodiscard]] std::optional<Timestamp> decode_timestamp(const std::string& text) {
+    const auto parsed = Timestamp::parse_rfc3339(text);
+    if (!parsed.has_value() || parsed->to_rfc3339() != text) {
+        return std::nullopt;
+    }
+    return parsed;
 }
 
 void encode_optional_string(TlvWriter& writer, std::uint64_t present_tag, std::uint64_t value_tag,
@@ -167,19 +177,7 @@ void encode_serial_identity(TlvWriter& writer, std::uint64_t manufacturer_tag, s
     if (!decode_optional_string(reader, model_present_tag, model_tag, model_text)) {
         return false;
     }
-    const auto manufacturer = ManufacturerIdentity::create(manufacturer_text);
-    const auto serial = SerialNumber::create(serial_text);
-    if (!manufacturer.has_value() || !serial.has_value()) {
-        return false;
-    }
-    std::optional<ModelIdentity> model;
-    if (model_text.has_value()) {
-        model = ModelIdentity::create(*model_text);
-        if (!model.has_value()) {
-            return false;
-        }
-    }
-    const auto combined = SerialIdentity::create(*manufacturer, *serial, model);
+    const auto combined = SerialIdentity::restore(manufacturer_text, serial_text, model_text);
     if (!combined.has_value()) {
         return false;
     }
@@ -238,12 +236,13 @@ void encode_reference(TlvWriter& writer, const Reference& reference) {
     bool have_namespace = false;
     bool have_external_kind = false;
     for (std::uint64_t seen = 2; seen < count; ++seen) {
-        if (!reader.next()) {
+        // The target is the last member, so a reference has one order of members.
+        if (have_target || !reader.next()) {
             return false;
         }
         switch (reader.tag()) {
             case tag::kReferenceTarget:
-                if (have_target || !reader.read_string(target)) {
+                if (!reader.read_string(target)) {
                     return false;
                 }
                 have_target = true;
@@ -264,7 +263,6 @@ void encode_reference(TlvWriter& writer, const Reference& reference) {
                 return false;
         }
     }
-    reader.leave_list();
 
     const auto decoded_evidence = static_cast<ReferenceEvidence>(evidence);
     switch (static_cast<Reference::Kind>(kind)) {
@@ -371,7 +369,6 @@ void encode_labels(TlvWriter& writer, std::uint64_t list_tag, std::uint64_t elem
         }
         labels.emplace_back(std::move(key), std::move(value));
     }
-    reader.leave_list();
     return true;
 }
 
@@ -395,7 +392,7 @@ void encode_references(TlvWriter& writer, std::uint64_t list_tag, const std::vec
     references.clear();
     references.reserve(static_cast<std::size_t>(count));
     for (std::uint64_t index = 0; index < count; ++index) {
-        if (!reader.next()) {
+        if (!reader.next() || !reader.expect(tag::kReference)) {
             return false;
         }
         Reference reference;
@@ -404,7 +401,6 @@ void encode_references(TlvWriter& writer, std::uint64_t list_tag, const std::vec
         }
         references.push_back(std::move(reference));
     }
-    reader.leave_list();
     return true;
 }
 
@@ -522,7 +518,7 @@ void encode_provenance(TlvWriter& writer, const std::vector<ProvenanceStep>& ste
         step.revision = AssetRevision(revision);
         step.action = static_cast<ProvenanceAction>(action);
         step.origin = static_cast<ProvenanceOrigin>(origin);
-        if (actor.empty() || actor == "system") {
+        if (actor == "system") {
             step.actor = ActorRef::system();
         } else {
             const auto writer = WriterId::create(actor);
@@ -532,7 +528,7 @@ void encode_provenance(TlvWriter& writer, const std::vector<ProvenanceStep>& ste
             step.actor = ActorRef::writer(*writer);
         }
         if (timestamp_present) {
-            const auto parsed = Timestamp::parse_rfc3339(timestamp);
+            const auto parsed = decode_timestamp(timestamp);
             if (!parsed.has_value()) {
                 return false;
             }
@@ -542,7 +538,6 @@ void encode_provenance(TlvWriter& writer, const std::vector<ProvenanceStep>& ste
         step.change = std::move(change);
         steps.push_back(std::move(step));
     }
-    reader.leave_list();
     return true;
 }
 
@@ -623,7 +618,22 @@ void encode_provenance(TlvWriter& writer, const std::vector<ProvenanceStep>& ste
             return false;
         }
     }
-    reader.leave_list();
+    // A closed incarnation is a copy of a record that was valid, so it keeps the bounds and the
+    // order of one. The predicate over live records does not look inside the history.
+    if (display_name.empty() || display_name.size() > limits.max_display_name_bytes ||
+        notes.size() > limits::kMaxNotesBytes) {
+        return false;
+    }
+    for (std::size_t index = 1; index < labels.size(); ++index) {
+        if (!(labels[index - 1].first < labels[index].first)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 1; index < references.size(); ++index) {
+        if (!(references[index - 1].canonical() < references[index].canonical())) {
+            return false;
+        }
+    }
 
     incarnation.generation = AssetGeneration(static_cast<std::uint32_t>(generation));
     incarnation.asset_class = static_cast<AssetClass>(asset_class);
@@ -651,7 +661,7 @@ void encode_provenance(TlvWriter& writer, const std::vector<ProvenanceStep>& ste
     incarnation.final_revision = AssetRevision(revision);
     incarnation.closed_at = TransactionSequence(closed_at);
     if (closed_time_present) {
-        const auto parsed = Timestamp::parse_rfc3339(closed_time);
+        const auto parsed = decode_timestamp(closed_time);
         if (!parsed.has_value()) {
             return false;
         }
@@ -869,8 +879,6 @@ void encode_record(TlvWriter& writer, const AssetRecord& record) {
         }
         record.history.push_back(std::move(incarnation));
     }
-    reader.leave_list();
-    reader.leave_list();
     return true;
 }
 
@@ -971,50 +979,171 @@ void encode_writer(TlvWriter& writer, const StoredWriter& stored) {
             return false;
         }
         record.outcome_kind = static_cast<StoredOutcomeKind>(outcome_kind);
-        bool ok = true;
-        for (std::uint64_t extra = 4; extra < inner && ok; ++extra) {
-            if (!reader.next()) {
-                ok = false;
-                break;
+        // The kind decides which members follow and in which order.
+        if (record.outcome_kind == StoredOutcomeKind::Error) {
+            std::string name;
+            if (!reader.next() || !reader.expect(tag::kIdempotencyErrorName) || !reader.read_string(name)) {
+                return false;
             }
-            switch (reader.tag()) {
-                case tag::kIdempotencyRevision: {
-                    std::uint64_t revision = 0;
-                    ok = reader.read_unsigned(revision);
-                    record.revision = revision;
-                    break;
-                }
-                case tag::kIdempotencyAsset:
-                    ok = decode_asset_id(reader, tag::kIdempotencyAsset, record.asset);
-                    break;
-                case tag::kIdempotencyErrorName: {
-                    std::string name;
-                    ok = reader.read_string(name);
-                    if (ok) {
-                        const auto code = error_code_from_name(name);
-                        ok = code.has_value();
-                        if (ok) {
-                            record.error_code = *code;
-                        }
-                    }
-                    break;
-                }
-                case tag::kIdempotencyErrorMessage:
-                    ok = reader.read_string(record.error_message);
-                    break;
-                default:
-                    ok = false;
-                    break;
+            const auto code = error_code_from_name(name);
+            if (!code.has_value()) {
+                return false;
             }
-        }
-        if (!ok) {
-            return false;
+            record.error_code = *code;
+            // The text is kept verbatim, and a refusal may quote the bytes it refused, so it is
+            // not required to be valid UTF-8.
+            std::string_view message;
+            if (!reader.next() || !reader.expect(tag::kIdempotencyErrorMessage) ||
+                !reader.read_string_view(message)) {
+                return false;
+            }
+            record.error_message.assign(message);
+        } else {
+            if (!reader.next() || !reader.expect(tag::kIdempotencyRevision) ||
+                !reader.read_unsigned(record.revision)) {
+                return false;
+            }
+            if (record.outcome_kind == StoredOutcomeKind::RegisteredAsset &&
+                (!reader.next() || !decode_asset_id(reader, tag::kIdempotencyAsset, record.asset))) {
+                return false;
+            }
         }
         stored.records.push_back(std::move(record));
     }
-    reader.leave_list();
-    reader.leave_list();
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Agreement between the members of a payload
+// ---------------------------------------------------------------------------
+
+/// The rules that hold between the members of a payload. The encoder and the decoder ask the
+/// same function, so nothing is written that the next open would refuse.
+[[nodiscard]] std::optional<std::string> check_payload_agreement(const StorePayload& payload) {
+    if (!payload.records.empty() && payload.sequence.is_zero()) {
+        return std::string("payload carries asset records with a zero transaction sequence");
+    }
+    if (payload.predecessor_sequence.is_zero()) {
+        if (payload.predecessor_crc != 0) {
+            return std::string("payload records a predecessor checksum without a predecessor");
+        }
+    } else if (!(payload.predecessor_sequence < payload.sequence)) {
+        return std::string("payload names a predecessor that does not precede it");
+    }
+    if (!payload.last_writer.empty() && !WriterId::create(payload.last_writer).has_value()) {
+        return std::string("payload records an invalid writer identity");
+    }
+    for (std::size_t index = 0; index < payload.records.size(); ++index) {
+        const AssetRecord& record = *payload.records[index];
+        if (index > 0 && !(payload.records[index - 1]->id < record.id)) {
+            return record_failure(index, "asset records are not in strictly ascending canonical order");
+        }
+        // Every accepted change leaves a step behind, and the newest one carries the revision and
+        // the sequence the record is checked against.
+        if (record.provenance.empty()) {
+            return record_failure(index, "record carries no provenance");
+        }
+        if (payload.sequence < record.last_sequence) {
+            return record_failure(index, "record was changed by a later transaction than the one that carries it");
+        }
+        if (record.supersedes.has_value() && record.last_sequence < record.supersedes->linked_at) {
+            return record_failure(index, "replacement link is newer than the record that carries it");
+        }
+        for (const AssetIncarnation& incarnation : record.history) {
+            if (record.last_sequence < incarnation.closed_at) {
+                return record_failure(index, "closed incarnation is newer than the record that carries it");
+            }
+        }
+    }
+    if (payload.writers.size() > payload.limits.max_tracked_writers) {
+        return std::string("payload tracks more writers than the configured bound");
+    }
+    for (std::size_t index = 0; index < payload.writers.size(); ++index) {
+        const StoredWriter& stored = payload.writers[index];
+        if (index > 0 && !(payload.writers[index - 1].writer < stored.writer)) {
+            return std::string("writer histories are not in strictly ascending order of the writer identity");
+        }
+        if (stored.records.size() > payload.limits.max_idempotency_records_per_writer) {
+            return std::string("writer history exceeds the configured bound");
+        }
+        for (std::size_t record_index = 1; record_index < stored.records.size(); ++record_index) {
+            if (!(stored.records[record_index - 1].sequence < stored.records[record_index].sequence)) {
+                return std::string("idempotency records are not in strictly ascending sequence order");
+            }
+        }
+        if (!stored.records.empty() && (stored.records.front().sequence != stored.low_water ||
+                                        stored.high_water < stored.records.back().sequence)) {
+            return std::string("writer history does not agree with the sequences it declares");
+        }
+    }
+    return std::nullopt;
+}
+
+/// The state rules a record of this payload has to satisfy. A payload records the policy it was
+/// written under, and only the records its own transaction changed were accepted under that
+/// policy. A record that was carried over was accepted under the rules in force at that time: a
+/// store written by a registry configured with a relaxed rule still loads after a stricter one
+/// wrote to it, and the audit reports the record as inconsistent.
+[[nodiscard]] StateConsistencyRules rules_of(const StorePayload& payload, const AssetRecord& record) {
+    if (payload.predecessor_sequence < record.last_sequence) {
+        return payload.policy.consistency;
+    }
+    StateConsistencyRules none;
+    none.require_installed_for_active = false;
+    none.require_installed_for_maintenance = false;
+    none.require_staged_for_provisioned = false;
+    none.require_terminal_for_superseded = false;
+    return none;
+}
+
+/// Reads back what this transaction changes. A value that has no durable form, such as an owner
+/// that is present and empty, is refused here instead of costing the store its newest generation
+/// at the next open. Everything else was read from a store or passed this check before.
+[[nodiscard]] std::optional<Error> check_readable(const StorePayload& payload) {
+    for (const auto& record : payload.records) {
+        if (!(payload.predecessor_sequence < record->last_sequence)) {
+            continue;
+        }
+        TlvWriter writer;
+        encode_record(writer, *record);
+        TlvReader reader(writer.buffer(), kPayloadDepth);
+        reader.begin();
+        AssetRecord decoded;
+        std::optional<std::string> failure;
+        if (!reader.next() || !reader.expect(tag::kRecord) || !decode_record(reader, payload.limits, decoded) ||
+            reader.next() || !reader.complete()) {
+            failure = "it carries a value that has no durable form";
+        } else {
+            failure = validate_asset_record(decoded, payload.limits, rules_of(payload, decoded));
+        }
+        if (failure.has_value()) {
+            Error error(ErrorCode::InvalidInput, "the asset record cannot be stored: " + *failure);
+            error.with_subject(record->id.to_string());
+            return error;
+        }
+    }
+    for (const StoredWriter& stored : payload.writers) {
+        if (stored.writer.text() != payload.last_writer) {
+            continue;
+        }
+        StoredWriter newest;
+        newest.writer = stored.writer;
+        if (!stored.records.empty()) {
+            newest.records.push_back(stored.records.back());
+        }
+        TlvWriter writer;
+        encode_writer(writer, newest);
+        TlvReader reader(writer.buffer(), kPayloadDepth);
+        reader.begin();
+        StoredWriter decoded;
+        if (!reader.next() || !reader.expect(tag::kWriter) || !decode_writer(reader, 1, decoded) || reader.next() ||
+            !reader.complete()) {
+            return make_error(ErrorCode::InvalidInput,
+                              "the outcome of this mutation cannot be stored: it carries a value that has no "
+                              "durable form");
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -1075,6 +1204,13 @@ Outcome<GenerationHeader> decode_generation_header(std::string_view file_bytes) 
         return make_error(ErrorCode::StoreCorrupt, "generation file header checksum does not match its contents");
     }
 
+    // The checksum ends before the reserved bytes, which are written as zero.
+    for (std::size_t offset = kOffsetReserved; offset < kHeaderBytes; ++offset) {
+        if (file_bytes[offset] != '\0') {
+            return make_error(ErrorCode::StoreCorrupt, "generation file header carries non-zero reserved bytes");
+        }
+    }
+
     GenerationHeader header;
     header.format_version = get32(kOffsetFormat);
     header.schema_version = get32(kOffsetSchema);
@@ -1119,6 +1255,18 @@ Outcome<std::string> encode_store_payload(const StorePayload& payload, std::uint
                           "refusing to encode " + std::to_string(payload.records.size()) +
                               " asset records; the configured bound is " +
                               std::to_string(payload.limits.max_assets));
+    }
+    for (const auto& record : payload.records) {
+        if (record == nullptr) {
+            return make_error(ErrorCode::InternalInvariantViolation, "payload carries a null asset record");
+        }
+    }
+    if (const auto disagreement = check_payload_agreement(payload); disagreement.has_value()) {
+        return make_error(ErrorCode::InternalInvariantViolation,
+                          "refusing to write an inventory that could not be read back: " + *disagreement);
+    }
+    if (const auto unreadable = check_readable(payload); unreadable.has_value()) {
+        return *unreadable;
     }
     TlvWriter writer;
     writer.reserve(1024 + payload.records.size() * 256U);
@@ -1168,9 +1316,6 @@ Outcome<std::string> encode_store_payload(const StorePayload& payload, std::uint
 
     writer.open_list(tag::kRecords, payload.records.size());
     for (const auto& record : payload.records) {
-        if (record == nullptr) {
-            return make_error(ErrorCode::InternalInvariantViolation, "payload carries a null asset record");
-        }
         encode_record(writer, *record);
     }
     writer.close_list();
@@ -1206,7 +1351,7 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
         return make_error(ErrorCode::InvalidLimits, "decoded bounds are self-inconsistent: " + *limits_check);
     }
 
-    TlvReader reader(payload, decode_limits.max_depth);
+    TlvReader reader(payload, std::max(decode_limits.max_depth, kPayloadDepth));
     reader.begin();
     if (!reader.next() || !reader.expect(tag::kPayload)) {
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload root", reader));
@@ -1239,7 +1384,8 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
     }
     result.predecessor_sequence = TransactionSequence(predecessor_sequence);
     std::uint64_t predecessor_crc = 0;
-    if (!reader.next() || !reader.expect(tag::kPredecessorCrc) || !reader.read_unsigned(predecessor_crc)) {
+    if (!reader.next() || !reader.expect(tag::kPredecessorCrc) ||
+        !reader.read_unsigned_checked(0xFFFFFFFFULL, predecessor_crc)) {
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload predecessor checksum", reader.status()));
     }
     result.predecessor_crc = static_cast<std::uint32_t>(predecessor_crc);
@@ -1294,8 +1440,6 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
         !reader.read_bool(result.policy.consistency.require_terminal_for_superseded)) {
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("consistency rule", reader.status()));
     }
-    reader.leave_list();
-    reader.leave_list();
 
     result.policy.serial_collision = static_cast<SerialCollisionPolicy>(serial_collision);
     result.policy.identity_reuse = static_cast<IdentityReusePolicy>(identity_reuse);
@@ -1317,14 +1461,22 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
         tag::kLimitsMaxWriters,         tag::kLimitsMaxOrphanTemporaries, tag::kLimitsMaxRetainedGenerations,
         tag::kLimitsMaxTraversalDepth,
     };
+    // Each bound is read against the width of the member that holds it: a wider value would be cut
+    // off, and the store would open under another bound than the one it records.
+    constexpr std::uint64_t kWide = 0xFFFFFFFFFFFFFFFFULL;
+    constexpr std::uint64_t kNarrow = 0xFFFFFFFFULL;
+    constexpr std::uint64_t kSize = static_cast<std::uint64_t>(static_cast<std::size_t>(-1));
+    const std::uint64_t limit_maxima[16] = {
+        kWide, kNarrow, kNarrow, kSize, kNarrow, kNarrow, kSize, kWide, kNarrow, kNarrow, kWide, kNarrow, kNarrow,
+        kNarrow, kNarrow, kNarrow,
+    };
     std::uint64_t limit_values[16] = {};
     for (std::size_t index = 0; index < 16; ++index) {
         if (!reader.next() || !reader.expect(limit_tags[index]) ||
-            !reader.read_unsigned(limit_values[index])) {
+            !reader.read_unsigned_checked(limit_maxima[index], limit_values[index])) {
             return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload limit value", reader.status()));
         }
     }
-    reader.leave_list();
     result.limits.max_assets = limit_values[0];
     result.limits.max_references_per_asset = static_cast<std::uint32_t>(limit_values[1]);
     result.limits.max_labels_per_asset = static_cast<std::uint32_t>(limit_values[2]);
@@ -1356,7 +1508,6 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload record list", reader.status()));
     }
     result.records.reserve(static_cast<std::size_t>(record_count));
-    std::optional<AssetId> previous_id;
     for (std::uint64_t index = 0; index < record_count; ++index) {
         if (!reader.next() || !reader.expect(tag::kRecord)) {
             return make_error(ErrorCode::StoreCorrupt,
@@ -1367,24 +1518,13 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
             return make_error(ErrorCode::StoreCorrupt,
                               tlv_failure("payload record " + std::to_string(index), reader));
         }
-        // The payload records the policy it was written under, so a record is validated
-        // against the rules in force when it was accepted: a store written by a registry
-        // configured with a relaxed rule still loads, and is reported as inconsistent by
-        // the audit rather than being refused as unreadable.
-        const auto validation = validate_asset_record(*record, result.limits, result.policy.consistency);
+        const auto validation = validate_asset_record(*record, result.limits, rules_of(result, *record));
         if (validation.has_value()) {
             return make_error(ErrorCode::StoreCorrupt,
                               record_failure(static_cast<std::size_t>(index), *validation));
         }
-        if (previous_id.has_value() && !(*previous_id < record->id)) {
-            return make_error(ErrorCode::StoreCorrupt,
-                              record_failure(static_cast<std::size_t>(index),
-                                             "asset records are not in strictly ascending canonical order"));
-        }
-        previous_id = record->id;
         result.records.push_back(std::move(record));
     }
-    reader.leave_list();
 
     if (!reader.next() || !reader.expect(tag::kWriters)) {
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload writers", reader.status()));
@@ -1404,22 +1544,16 @@ Outcome<StorePayload> decode_store_payload(std::string_view payload, const Decod
             return make_error(ErrorCode::StoreCorrupt,
                               tlv_failure("payload writer " + std::to_string(index), reader));
         }
-        for (std::size_t record_index = 1; record_index < stored.records.size(); ++record_index) {
-            if (!(stored.records[record_index - 1].sequence < stored.records[record_index].sequence)) {
-                return make_error(ErrorCode::StoreCorrupt,
-                                  "idempotency records are not in strictly ascending sequence order");
-            }
-        }
         result.writers.push_back(std::move(stored));
     }
-    reader.leave_list();
 
-    reader.leave_list();
-    if (!reader.exhausted()) {
+    // Asking for one more element closes every list that is still open, and with it checks that
+    // each of them held exactly what it declared.
+    if (reader.next() || !reader.complete()) {
         return make_error(ErrorCode::StoreCorrupt, tlv_failure("payload trailing bytes", reader));
     }
-    if (!result.records.empty() && result.sequence.is_zero()) {
-        return make_error(ErrorCode::StoreCorrupt, "payload carries asset records with a zero transaction sequence");
+    if (const auto disagreement = check_payload_agreement(result); disagreement.has_value()) {
+        return make_error(ErrorCode::StoreCorrupt, *disagreement);
     }
     return result;
 }

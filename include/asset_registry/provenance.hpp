@@ -54,6 +54,7 @@ public:
 
     /// Parses a strict RFC 3339 UTC timestamp with second or nanosecond
     /// precision: "YYYY-MM-DDTHH:MM:SSZ" or "YYYY-MM-DDTHH:MM:SS.fffffffffZ".
+    /// A fraction of zero is rejected: a whole second has one spelling, the short one.
     /// Offsets other than Z are rejected so that the in-memory value is
     /// unambiguously UTC.
     [[nodiscard]] static std::optional<Timestamp> parse_rfc3339(std::string_view text) noexcept;

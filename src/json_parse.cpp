@@ -3,8 +3,6 @@
 
 #include "json_parse.hpp"
 
-#include <limits>
-
 #include "asset_registry/text.hpp"
 
 namespace asset_registry::internal {
@@ -31,9 +29,12 @@ public:
 private:
     /// Builds the rejection for the current offset. Returned as an Error so the
     /// caller's Outcome type converts implicitly.
-    [[nodiscard]] Error fail(std::string message) const {
+    [[nodiscard]] Error fail(std::string message) const { return fail_at(offset_, std::move(message)); }
+
+    /// Builds the rejection for a fault that began before the current offset.
+    [[nodiscard]] static Error fail_at(std::size_t position, std::string message) {
         std::string full = "document is not valid JSON at byte ";
-        full += std::to_string(offset_);
+        full += std::to_string(position);
         full += ": ";
         full += message;
         return Error(ErrorCode::ImportRecordInvalid, std::move(full));
@@ -127,13 +128,14 @@ private:
             if (offset_ >= document_.size() || document_[offset_] != '"') {
                 return fail("an object member name must be a string");
             }
+            const std::size_t name_start = offset_;
             auto name = parse_string();
             if (!name) {
                 return name.error();
             }
             for (const JsonMember& existing : value->members) {
                 if (existing.name == name.value()) {
-                    return fail("the object repeats the member name: " + name.value());
+                    return fail_at(name_start, "the object repeats the member name: " + name.value());
                 }
             }
             skip_whitespace();
@@ -184,10 +186,8 @@ private:
     }
 
     [[nodiscard]] Outcome<JsonValuePtr> parse_number() {
-        bool negative = false;
         if (offset_ < document_.size() && document_[offset_] == '-') {
-            negative = true;
-            ++offset_;
+            return fail("only non-negative integers are accepted; signs are rejected");
         }
         const std::size_t digits_start = offset_;
         while (offset_ < document_.size() && document_[offset_] >= '0' && document_[offset_] <= '9') {
@@ -203,34 +203,10 @@ private:
                 return fail("only integers are accepted; fractions and exponents are rejected");
             }
         }
-        if (negative) {
-            // Signed values are only meaningful for timestamps, which are validated
-            // against the representable range after parsing.
-            std::int64_t magnitude = 0;
-            for (const char digit : digits) {
-                const auto value = static_cast<std::int64_t>(digit - '0');
-                if (magnitude > (std::numeric_limits<std::int64_t>::max() - value) / 10) {
-                    return fail("integer magnitude exceeds the representable range");
-                }
-                magnitude = magnitude * 10 + value;
-            }
-            if (magnitude == 0 && digits == "0") {
-                auto value = std::make_shared<JsonValue>();
-                value->kind = JsonValue::Kind::Int;
-                value->signed_value = 0;
-                return JsonValuePtr(std::move(value));
-            }
-            if (magnitude - 1 > std::numeric_limits<std::int64_t>::max()) {
-                return fail("integer magnitude exceeds the representable range");
-            }
-            auto value = std::make_shared<JsonValue>();
-            value->kind = JsonValue::Kind::Int;
-            value->signed_value = -magnitude;
-            return JsonValuePtr(std::move(value));
-        }
         const auto parsed = parse_unsigned_decimal(digits);
         if (!parsed.has_value()) {
-            return fail("integer is not in canonical decimal form or exceeds the representable range");
+            return fail_at(digits_start,
+                           "integer is not in canonical decimal form or exceeds the representable range");
         }
         auto value = std::make_shared<JsonValue>();
         value->kind = JsonValue::Kind::UInt;
@@ -239,6 +215,7 @@ private:
     }
 
     [[nodiscard]] Outcome<std::string> parse_string() {
+        const std::size_t string_start = offset_;
         ++offset_;  // consume opening quote
         std::string result;
         while (true) {
@@ -251,6 +228,7 @@ private:
                 break;
             }
             if (character == '\\') {
+                const std::size_t escape_start = offset_;
                 ++offset_;
                 if (offset_ >= document_.size()) {
                     return fail("unterminated escape sequence");
@@ -290,7 +268,8 @@ private:
                         if (value >= 0xD800U && value <= 0xDBFFU) {
                             if (offset_ + 1 >= document_.size() || document_[offset_] != '\\' ||
                                 document_[offset_ + 1] != 'u') {
-                                return fail("a high surrogate must be followed by a low surrogate escape");
+                                return fail_at(escape_start,
+                                               "a high surrogate must be followed by a low surrogate escape");
                             }
                             offset_ += 2;
                             auto low = parse_hex4();
@@ -298,17 +277,19 @@ private:
                                 return low.error();
                             }
                             if (low.value() < 0xDC00U || low.value() > 0xDFFFU) {
-                                return fail("a high surrogate must be followed by a low surrogate escape");
+                                return fail_at(escape_start,
+                                               "a high surrogate must be followed by a low surrogate escape");
                             }
                             value = 0x10000U + ((value - 0xD800U) << 10U) + (low.value() - 0xDC00U);
                         } else if (value >= 0xDC00U && value <= 0xDFFFU) {
-                            return fail("a low surrogate appeared without a preceding high surrogate");
+                            return fail_at(escape_start,
+                                           "a low surrogate appeared without a preceding high surrogate");
                         }
                         append_utf8(result, value);
                         break;
                     }
                     default:
-                        return fail("unrecognised escape sequence");
+                        return fail_at(escape_start, "unrecognised escape sequence");
                 }
                 continue;
             }
@@ -319,7 +300,7 @@ private:
             ++offset_;
         }
         if (validate_utf8(result, true) != Utf8Status::Valid) {
-            return fail("string content is not structurally valid UTF-8");
+            return fail_at(string_start, "string content is not structurally valid UTF-8");
         }
         return result;
     }

@@ -6,6 +6,7 @@
 #include "asset_registry/authority.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -64,6 +65,11 @@ MutationEnvelope WriterSession::advance(std::optional<std::string> idempotency_k
         next_sequence_ = *next;
     }
     return envelope;
+}
+
+std::uint64_t AuthorityToken::next_issuer() noexcept {
+    static std::atomic<std::uint64_t> issuers{0};
+    return issuers.fetch_add(1) + 1;
 }
 
 std::string AuthorityToken::to_string() const {

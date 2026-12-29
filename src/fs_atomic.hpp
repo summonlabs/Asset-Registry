@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "asset_registry/error.hpp"
 
@@ -24,6 +25,13 @@ namespace asset_registry::internal {
 
 /// Operating system error text for the most recent failure on this thread.
 [[nodiscard]] std::string last_system_error();
+
+/// The path as UTF-8 text, for messages and listings. `path::string()` throws on
+/// Windows for a name outside the system code page.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
+/// The path that `path_text` rendered.
+[[nodiscard]] std::filesystem::path path_from_text(std::string_view text);
 
 /// Reads an entire file into memory. Fails with StoreNotFound when the path does
 /// not exist, StoreIoError when it cannot be read, and StoreIntegrityFailed when
@@ -42,6 +50,11 @@ Outcome<void> write_file_flushed(const std::filesystem::path& path, std::string_
 /// directory handle can be flushed.
 Outcome<void> publish_replace(const std::filesystem::path& source, const std::filesystem::path& destination);
 
+/// Replaces `destination` by a file holding `bytes`: staged in `tmp_directory`,
+/// flushed, and moved into place. A crash leaves the old content or the new one.
+Outcome<void> replace_file_flushed(const std::filesystem::path& tmp_directory,
+                                   const std::filesystem::path& destination, std::string_view bytes);
+
 /// Flushes a directory entry so a rename or create inside it is durable where the
 /// platform supports it. A no-op on platforms without directory flushing.
 Outcome<void> sync_directory(const std::filesystem::path& directory);
@@ -55,7 +68,8 @@ Outcome<void> sync_directory(const std::filesystem::path& directory);
 /// Removes a file, reporting StoreIoError on failure other than "not found".
 Outcome<void> remove_file(const std::filesystem::path& path);
 
-/// Lists regular files directly inside `directory`, sorted ascending by filename.
+/// Lists regular files directly inside `directory` as UTF-8 names (see
+/// `path_from_text`), sorted ascending.
 /// Returns an empty vector when the directory does not exist.
 [[nodiscard]] Outcome<std::vector<std::string>> list_files(const std::filesystem::path& directory);
 

@@ -106,7 +106,7 @@ std::size_t known_asset_class_count() noexcept {
 }
 
 bool is_known(AssetClass value) noexcept {
-    return value != AssetClass::Unknown;
+    return value != AssetClass::Unknown && static_cast<std::size_t>(value) <= known_asset_class_count();
 }
 
 bool is_power_class(AssetClass value) noexcept {

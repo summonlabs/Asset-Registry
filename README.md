@@ -130,7 +130,8 @@ declared length against the actual file size, then the payload checksum, then a 
 
 A commit stages the complete image, re-reads it and verifies its checksums, atomically
 replaces the destination, and only then publishes the pointer and flushes the metadata
-record. A failure at any point leaves the previous generation authoritative.
+record, both of them staged and moved into place as well. A failure at any point up to the
+pointer leaves the previous generation authoritative; from the pointer on the commit stands.
 
 The payload is a canonical tag/length/value encoding: every integer has exactly one width,
 every list carries its element count, every enumeration is a number checked against its
@@ -144,7 +145,11 @@ throwing. It is the trust boundary for every durable artefact and every imported
 * Recovery selects the highest-numbered fully valid generation and reports what it did:
   `None`, `RolledBackToLastValid`, `DamagedGenerationQuarantined`,
   `RemovedOrphanTemporaries`, or `Initialised`. A damaged generation is never published, and
-  a store whose only generation is damaged is refused rather than silently re-created.
+  a store whose only generation is damaged is refused rather than silently re-created. The
+  damaged file stays; when its number is used again it is kept beside the new one as
+  `gen-<sequence>.dat.damaged`. A generation that cannot be read at the moment, that a newer
+  build wrote, or that exceeds the configured bounds is not damaged: the open fails.
+* A `meta` record that is lost or damaged is rebuilt from the newest valid generation.
 * Opening a store mints a new epoch. A writer session armed under an earlier epoch is fenced
   out, in this process and in any other.
 * A writer's sequence advances for every attempt. A repeated sequence with a matching
@@ -180,6 +185,7 @@ convenience. `tests/` contains:
 | `ar_test_adversarial` | Hostile text, malformed documents, integer edges, oversized batches, authority abuse. |
 | `ar_test_concurrency` | Readers during writes, concurrent writers, close during a mutation, revocation, race proof. |
 | `ar_test_multiprocess` | Real processes: cross-process authority, lock exclusion, epoch fencing, kill and restart. |
+| `test_contract_<subject>` | 213 cases in 14 programs, one per subject, that hold the implementation to this document, `CONTRIBUTING.md`, and the header comments. |
 
 The harness has no timeout and no watchdog: a case that hangs hangs the run, because a hang
 is a defect to be diagnosed rather than a case to be killed.

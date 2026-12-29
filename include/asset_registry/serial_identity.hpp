@@ -55,6 +55,8 @@ public:
     }
 
 private:
+    friend class SerialIdentity;
+
     std::string name_;
     std::string comparison_key_;
 };
@@ -82,6 +84,8 @@ public:
     }
 
 private:
+    friend class SerialIdentity;
+
     std::string text_;
     std::string comparison_key_;
 };
@@ -109,11 +113,16 @@ public:
     }
 
 private:
+    friend class SerialIdentity;
+
     std::string text_;
     std::string comparison_key_;
 };
 
-/// Canonical collision key: manufacturer key + unit separator + serial key.
+/// Canonical collision key: manufacturer key + separator + serial key. The separator
+/// is '/', or two spaces when the manufacturer key itself contains '/', so that
+/// "A/B" + "C" and "A" + "B/C" stay two identities: a folded key never contains two
+/// spaces in a row.
 ///
 /// The model is deliberately excluded. Two records that claim the same
 /// manufacturer and serial describe the same physical object even if the model
@@ -124,7 +133,9 @@ public:
     SerialIdentity() = default;
 
     /// Builds an identity from validated parts. `manufacturer` and `serial` are
-    /// both required; `model` is optional.
+    /// both required; `model` is optional. A manufacturer that ends in '/', or a
+    /// serial that ends in '/' before a model, is refused: its text would read back
+    /// as a different identity.
     [[nodiscard]] static std::optional<SerialIdentity> create(const ManufacturerIdentity& manufacturer,
                                                              const SerialNumber& serial,
                                                              const std::optional<ModelIdentity>& model);
@@ -133,6 +144,13 @@ public:
     /// separator is chosen because it cannot appear in a valid serial: control
     /// characters and '/' runs are rejected by the component validators.
     [[nodiscard]] static std::optional<SerialIdentity> parse(std::string_view text);
+
+    /// Rebuilds an identity from the parts recorded in a store. Release 1.0.0 stored
+    /// spellings that create() refuses (tabs, line breaks in a manufacturer or model,
+    /// zero-width joiners, a '/' at the end of a part), and a store that holds one
+    /// must stay readable. For durable state only, never for external input.
+    [[nodiscard]] static std::optional<SerialIdentity> restore(std::string_view manufacturer, std::string_view serial,
+                                                              const std::optional<std::string>& model);
 
     [[nodiscard]] const ManufacturerIdentity& manufacturer() const noexcept { return manufacturer_; }
     [[nodiscard]] const SerialNumber& serial() const noexcept { return serial_; }
@@ -161,6 +179,9 @@ public:
     }
 
 private:
+    [[nodiscard]] static SerialIdentity assemble(const ManufacturerIdentity& manufacturer, const SerialNumber& serial,
+                                                 const std::optional<ModelIdentity>& model);
+
     ManufacturerIdentity manufacturer_;
     SerialNumber serial_;
     std::optional<ModelIdentity> model_;

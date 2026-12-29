@@ -164,8 +164,18 @@ void benchmark_reopen(const std::filesystem::path& work, std::uint64_t count) {
     if (!std::filesystem::exists(directory)) {
         return;
     }
+    std::uint32_t retained = 0;
+    {
+        RecoveryReport report;
+        auto reader = AssetRegistry::open(directory, StoreOpenMode::ReadOnly, StoreOpenOptions{}, report);
+        if (!reader) {
+            std::fprintf(stderr, "read-only open failed: %s\n", reader.error().to_string().c_str());
+            std::exit(1);
+        }
+        retained = reader.value()->store()->retained_generation_count();
+    }
     std::printf("open and recover: %llu assets, %u retained generation(s)\n",
-                static_cast<unsigned long long>(count), 0U);
+                static_cast<unsigned long long>(count), retained);
     constexpr int kRounds = 5;
     const SteadyClock::time_point start = SteadyClock::now();
     std::uint64_t checksum = 0;
@@ -491,13 +501,23 @@ int main(int argc, char** argv) {
         scales = {100, 1000};
     } else if (scale_argument == "large") {
         scales = {1000, 10000, 100000};
-    } else {
+    } else if (scale_argument == "standard") {
         scales = {100, 1000, 10000};
     }
+    if (argc > 2 || scales.empty()) {
+        std::fprintf(stderr, "usage: %s [small|standard|large]\n", argv[0]);
+        return 2;
+    }
 
-    const std::filesystem::path work = std::filesystem::temp_directory_path() / "asset-registry-benchmarks";
-    std::filesystem::remove_all(work);
-    std::filesystem::create_directories(work);
+    // A directory of its own for every run: only what this run made is removed, and a second
+    // run at the same time keeps its stores.
+    const std::filesystem::path work =
+        std::filesystem::temp_directory_path() /
+        ("asset-registry-benchmarks-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directories(work)) {
+        std::fprintf(stderr, "the benchmark directory exists already: %s\n", work.string().c_str());
+        return 1;
+    }
 
     print_environment();
     const SteadyClock::time_point overall = SteadyClock::now();

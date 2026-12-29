@@ -11,12 +11,20 @@ namespace asset_registry {
 namespace {
 
 [[nodiscard]] std::uint64_t string_bytes(const std::string& value) noexcept {
-    // Approximate retained capacity: std::string may hold more than size() bytes.
-    return static_cast<std::uint64_t>(value.capacity());
+    // The length and not the capacity: the capacity depends on how the string was built, so equal
+    // records would have different estimates before and after a restart.
+    return static_cast<std::uint64_t>(value.size());
 }
 
 [[nodiscard]] std::uint64_t vector_bytes(std::size_t count, std::size_t element_size) noexcept {
     return static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size);
+}
+
+/// True when both dimensions hold a value of their enumeration. A value outside it could be written
+/// to the store but not read back.
+[[nodiscard]] bool is_state_in_domain(const AssetState& state) noexcept {
+    return static_cast<std::size_t>(state.lifecycle) < lifecycle_state_count() &&
+           static_cast<std::size_t>(state.installation) < installation_state_count();
 }
 
 [[nodiscard]] std::string suffix_index(std::size_t index) {
@@ -136,8 +144,11 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
     if (record.id.is_nil()) {
         return std::string("asset identity is the nil identifier");
     }
-    if (record.asset_class == AssetClass::Unknown) {
+    if (!is_known(record.asset_class)) {
         return std::string("asset class is unknown; a stored record must carry a classified object");
+    }
+    if (!is_state_in_domain(record.state)) {
+        return std::string("asset state carries a value outside its domain");
     }
     if (record.serial_identity.empty()) {
         return std::string("asset carries no manufacturer/serial identity");
@@ -148,9 +159,16 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
     if (record.revision.is_zero()) {
         return std::string("asset revision is zero; revisions start at one");
     }
-    if (record.metadata.display_name.empty() ||
-        !is_display_text(record.metadata.display_name, bounds.max_display_name_bytes)) {
+    // Release 1.0.0 stored display names with tabs, line breaks, and zero-width joiners. The
+    // registry refuses them where they come in (is_display_text), but a store that holds one stays
+    // readable, so this predicate asks only for what that release asked for.
+    if (record.metadata.display_name.size() > bounds.max_display_name_bytes ||
+        validate_utf8(record.metadata.display_name, false) != Utf8Status::Valid) {
         return std::string("asset display name is missing or violates display-text rules");
+    }
+    if ((record.metadata.owner.has_value() && record.metadata.owner->empty()) ||
+        (record.metadata.site.has_value() && record.metadata.site->empty())) {
+        return std::string("asset owner or site is present but empty");
     }
     if (!record.metadata.notes.empty() &&
         validate_utf8(record.metadata.notes) != Utf8Status::Valid) {
@@ -189,6 +207,9 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
     for (const Reference& reference : record.references) {
         if (reference.canonical().empty()) {
             return std::string("asset carries a reference with an empty canonical key");
+        }
+        if (reference.evidence() > ReferenceEvidence::Stale) {
+            return "asset carries a reference with evidence outside its domain: " + reference.canonical();
         }
         switch (reference.kind()) {
             case Reference::Kind::Capability:
@@ -229,6 +250,12 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
         if (step.revision.is_zero()) {
             return std::string("provenance step carries a zero revision") + suffix_index(index);
         }
+        if (step.action > ProvenanceAction::RecoveredFromStore || step.origin > ProvenanceOrigin::IdentityReuse) {
+            return std::string("provenance step carries an action or origin outside its domain") + suffix_index(index);
+        }
+        if (step.recorded_at.has_value() && step.recorded_at->unix_nanos() > Timestamp::kMaxUnixNanos) {
+            return std::string("provenance step carries a timestamp outside the accepted range") + suffix_index(index);
+        }
         if (step.reason.size() > limits::kMaxReasonBytes) {
             return std::string("provenance step reason exceeds the maximum length") + suffix_index(index);
         }
@@ -258,20 +285,27 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
     if (record.history.size() > bounds.max_generations_per_asset) {
         return std::string("asset incarnation history exceeds the configured bound");
     }
-    AssetGeneration previous_generation = record.generation;
+    // Oldest first, and every incarnation is older than the live one.
+    AssetGeneration previous_generation(0);
     for (std::size_t index = 0; index < record.history.size(); ++index) {
         const AssetIncarnation& incarnation = record.history[index];
         if (incarnation.generation.is_zero()) {
             return std::string("incarnation carries a zero generation") + suffix_index(index);
         }
-        if (!(incarnation.generation < previous_generation)) {
+        if (!(previous_generation < incarnation.generation) || !(incarnation.generation < record.generation)) {
             return std::string("incarnation history is not in strictly ascending generation order") + suffix_index(index);
         }
         if (incarnation.final_revision.is_zero()) {
             return std::string("incarnation carries a zero final revision") + suffix_index(index);
         }
-        if (incarnation.asset_class == AssetClass::Unknown) {
+        if (incarnation.closed_time.has_value() && incarnation.closed_time->unix_nanos() > Timestamp::kMaxUnixNanos) {
+            return std::string("incarnation carries a timestamp outside the accepted range") + suffix_index(index);
+        }
+        if (!is_known(incarnation.asset_class)) {
             return std::string("incarnation carries an unknown asset class") + suffix_index(index);
+        }
+        if (!is_state_in_domain(incarnation.state)) {
+            return std::string("incarnation carries a state outside its domain") + suffix_index(index);
         }
         previous_generation = incarnation.generation;
     }
@@ -288,6 +322,9 @@ std::optional<std::string> validate_asset_record(const AssetRecord& record, cons
         }
         if (link.predecessor_final_revision.is_zero()) {
             return std::string("replacement link carries a zero predecessor revision");
+        }
+        if (link.cause > ReplacementCause::WarrantyReturn) {
+            return std::string("replacement link carries a cause outside its domain");
         }
         if (link.linked_at.is_zero()) {
             return std::string("replacement link carries a zero transaction sequence");

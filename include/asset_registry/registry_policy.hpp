@@ -123,6 +123,11 @@ struct ASSET_REGISTRY_API RegistryPolicy {
 
 [[nodiscard]] ASSET_REGISTRY_API const RegistryPolicy& default_policy() noexcept;
 
+/// Validates a policy set. Rejects a value outside its enumeration, which the store
+/// could record but would refuse to load. Returns an empty optional when the set is
+/// usable.
+[[nodiscard]] ASSET_REGISTRY_API std::optional<std::string> validate_policy(const RegistryPolicy& policy);
+
 }  // namespace asset_registry
 
 #endif  // ASSET_REGISTRY_REGISTRY_POLICY_HPP

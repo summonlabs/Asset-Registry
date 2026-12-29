@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -151,6 +152,8 @@ struct ASSET_REGISTRY_API AssetView {
     const std::vector<ProvenanceStep>* provenance = nullptr;
     /// Superseded incarnations, oldest first.
     const std::vector<AssetIncarnation>* history = nullptr;
+    /// Keeps the snapshot body alive that provenance and history point into.
+    std::shared_ptr<const void> owner = nullptr;
 
     /// True when the record is in a lifecycle state that permits workload.
     [[nodiscard]] bool permits_workload() const noexcept { return asset_registry::permits_workload(state.lifecycle); }
